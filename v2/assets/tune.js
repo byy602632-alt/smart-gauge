@@ -1,11 +1,10 @@
-
 /* ============================================================
    ECU TUNE — tuning screen: maps, table editor, 3D, tools
    ============================================================ */
 (function () {
   'use strict';
   if (typeof console !== 'undefined') console.log('[ECU TUNE] tune.js เวอร์ชันกราฟสไตล์ TunerPro (3D + ลากจุด 2D)');
- 
+
   const sel = { r: 0, c: 0 };
   let mode = 'table';
   let built = false;
@@ -26,15 +25,15 @@
   };
   
   let lastRange = { min: 0, max: 1 };
- 
+
   // --- State สำหรับการลากคลุมเลือกหลายช่อง (Drag Selection) ---
   let isSelecting = false;
   let startCoords = null; // { r, c }
   let selectedRange = { minR: 0, maxR: 0, minC: 0, maxC: 0 };
- 
+
   const item = () => App.state.items[App.state.mapIdx] || null;
   const def = () => App.state.xdf;
- 
+
   /* ---------------- helpers ---------------- */
   function cellVal(it, r, c) {
     try { return Xdf.readCell(it, r, c, App.state.bin, App.state.xdf); }
@@ -71,18 +70,18 @@
     }
     return String(v);
   }
- 
+
   /* ---------------- render ---------------- */
   function render() {
     bindOnce();
     const s = App.state;
     const hasBin = !!s.bin;
     const hasXdf = !!s.xdf;
- 
+
     if (hasXdf && hasBin && window.Xdf && typeof Xdf.resolve === 'function') {
       Xdf.resolve(s.xdf, s.bin);
     }
- 
+
     const binChip = document.getElementById('fBinChip');
     const xdfChip = document.getElementById('fXdfChip');
     binChip.classList.toggle('filled', hasBin);
@@ -95,10 +94,10 @@
     document.getElementById('fXdfMeta').textContent = hasXdf
       ? (s.xdf.items.length + ' ตาราง · ' + (s.xdf.version || 'XDF'))
       : 'คำนิยามตาราง (TunerPro)';
- 
+
     document.getElementById('tuneEmpty').hidden = hasBin;
     document.getElementById('tuneBody').hidden = !hasBin;
- 
+
     const note = document.getElementById('tuneNote');
     let langFix = false;
     if (hasBin) {
@@ -115,11 +114,11 @@
       note.innerHTML = txt;
       note.hidden = !show;
     }
- 
+
     if (!hasBin) return;
     const it = item();
     if (!it) return;
- 
+
     document.getElementById('mapCount').textContent = '(' + (s.mapIdx + 1) + '/' + s.items.length + ')';
     document.getElementById('mapTitle').textContent = it.title;
     document.getElementById('mapMeta').textContent =
@@ -128,36 +127,36 @@
     document.getElementById('mapChanged').textContent = it.changed || 0;
     document.getElementById('btnUndo').style.opacity = s.undo.length ? 1 : 0.45;
     document.getElementById('btnRedo').style.opacity = s.redo.length ? 1 : 0.45;
- 
+
     if (mode === 'table') renderTable(it);
     else { renderSurface(it); }
     renderCellInfo(it);
   }
- 
+
   function renderTable(it) {
     const wrap = document.getElementById('tableWrap');
     const table = document.getElementById('mapGrid');
     wrap.hidden = false;
     document.getElementById('surface3d').hidden = true;
     document.getElementById('surfBar').hidden = true;
- 
+
     const range = App.mapValueRange(it);
     lastRange = range;
     const span = range.max - range.min || 1;
     if (sel.r >= it.rows) sel.r = 0;
     if (sel.c >= it.cols) sel.c = 0;
- 
+
     // แกนจริงจาก XDF แบบเดียวกับ TunerPro: X อยู่ด้านบน (เช่น TPS), Y อยู่ด้านซ้าย (เช่น RPM)
     const topLabels = it.x && it.x.length === it.cols ? it.x : Array.from({ length: it.cols }, (_, i) => i);
     const sideLabels = it.y && it.y.length === it.rows ? it.y : Array.from({ length: it.rows }, (_, i) => i);
     const xAxis = it.axes && it.axes.x, yAxis = it.axes && it.axes.y;
- 
+
     let html = '<thead><tr><th class="corner"></th>';
     for (let c = 0; c < it.cols; c++) {
       html += '<th class="' + (c === sel.c ? 'sel' : '') + '">' + axisText(topLabels[c], xAxis) + '</th>';
     }
     html += '</tr></thead><tbody>';
- 
+
     for (let r = 0; r < it.rows; r++) {
       html += '<tr><td class="axis ' + (r === sel.r ? 'sel' : '') + '">' + axisText(sideLabels[r], yAxis) + '</td>';
       for (let c = 0; c < it.cols; c++) {
@@ -168,7 +167,7 @@
         
         const isSelectedRange = r >= selectedRange.minR && r <= selectedRange.maxR && c >= selectedRange.minC && c <= selectedRange.maxC;
         const isSel = r === sel.r && c === sel.c;
- 
+
         html += '<td class="cell' + (isSel ? ' sel' : '') + (isSelectedRange ? ' selected-range' : '') + (dirty ? ' dirty' : '') +
           '" data-r="' + r + '" data-c="' + c + '" style="background:' + bg + '">' +
           (it.kind === 'flag' ? (v ? 'ON' : 'OFF') : valText(it, v)) + '</td>';
@@ -178,7 +177,7 @@
     html += '</tbody>';
     table.innerHTML = html;
   }
- 
+
   function renderCellInfo(it) {
     const v = cellVal(it, sel.r, sel.c);
     const raw = cellRaw(it, sel.r, sel.c);
@@ -190,7 +189,7 @@
       ' · <b>' + App.esc(valText(it, v)) + (it.units ? ' ' + App.esc(it.units) : '') + '</b>' +
       ' · ' + Xdf.fmtHex(addr);
   }
- 
+
   /* ---------------- editing ---------------- */
   function writeCellValue(it, r, c, value, label) {
     App.beginEdit();
@@ -200,7 +199,7 @@
     if (!done) { App.toast('ค่าไม่เปลี่ยน'); }
     return done;
   }
- 
+
   function editSheet(it, r, c) {
     const v = cellVal(it, r, c);
     const isFlag = it.kind === 'flag';
@@ -222,7 +221,7 @@
       '<button class="btn sm" id="btnResetCell">คืนค่าเดิม</button>' +
       '</div>'
     );
- 
+
     const valInput = document.getElementById('cellValue');
     const readVal = () => {
       if (!valInput) return v;
@@ -230,7 +229,7 @@
       return isNaN(n) ? v : n;
     };
     if (valInput) valInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); apply(); } });
- 
+
     function apply() {
       const nv = readVal();
       if (writeCellValue(it, r, c, nv, 'แก้ช่อง ' + (r + 1) + ',' + (c + 1))) {
@@ -254,10 +253,10 @@
       if (valInput) valInput.value = Number.isInteger(cur) ? cur : cur.toFixed(2);
     });
   }
- 
+
   /* ---------------- 3D surface & Line Graph (สไตล์ TunerPro) ---------------- */
   const GRAPH_BG = '#ffffff';
- 
+
   function lerpStops(stops, t) {
     t = Math.max(0, Math.min(1, t));
     for (let i = 1; i < stops.length; i++) {
@@ -271,7 +270,7 @@
   // ไล่สีแบบ TunerPro: น้ำเงิน -> ฟ้า -> เขียว -> เขียวสว่าง
   const SURF_STOPS = [[0, [0, 40, 255]], [0.33, [0, 200, 255]], [0.66, [0, 255, 110]], [1, [150, 255, 0]]];
   function surfColor(t) { const c = lerpStops(SURF_STOPS, t); return 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')'; }
- 
+
   function isVector(it) { return it.cols === 1 || it.rows === 1; }
   function vecCell(it, i) { return it.cols === 1 ? [i, 0] : [0, i]; }
   function vecLen(it) { return it.cols === 1 ? it.rows : it.cols; }
@@ -285,7 +284,7 @@
     const p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p;
     return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : n <= 7.5 ? 7.5 : 10) * p;
   }
- 
+
   function renderSurface(it) {
     document.getElementById('tableWrap').hidden = true;
     const cv = document.getElementById('surface3d');
@@ -294,7 +293,7 @@
     const bar = document.getElementById('surfBar');
     bar.hidden = false;
     surf.canvas = cv;
- 
+
     const range = App.mapValueRange(it);
     lastRange = range;
     document.getElementById('surfMin').textContent = App.fmt(range.min, 1);
@@ -304,7 +303,7 @@
     if (legend) legend.style.background = vec ? 'transparent'
       : 'linear-gradient(90deg,#0028ff,#00c8ff,#00ff6e,#96ff00)';
     if (bar.lastElementChild) bar.lastElementChild.textContent = vec ? 'ลากจุดขึ้น-ลงเพื่อแก้ค่า' : 'ลากเพื่อหมุน · ล้อเมาส์ซูม';
- 
+
     const dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth, h = cv.clientHeight;
     if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
@@ -320,11 +319,11 @@
     ctx.font = 'bold 14px Arial, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(it.title || '', w / 2, 20, w - 20);
- 
+
     if (vec) drawLineGraph(ctx, cv, it, w, h);
     else drawSurface3D(ctx, cv, it, w, h, range);
   }
- 
+
   /* ----- กราฟเส้น 2D (ตาราง 1 มิติ เช่น Breakpoints) ลากจุดได้ ----- */
   function drawLineGraph(ctx, cv, it, w, h) {
     const n = vecLen(it);
@@ -341,17 +340,17 @@
     let lo = dmin < 0 ? -niceCeil(-dmin) : 0, hi = niceCeil(Math.max(dmax, 1e-9));
     if (cv._dragRange) { lo = cv._dragRange.lo; hi = cv._dragRange.hi; }
     const span = hi - lo || 1;
- 
+
     const padL = 52, padR = 22, padT = 36, padB = 58;
     const gw = w - padL - padR, gh = h - padT - padB;
- 
+
     // ตำแหน่งแกน X สัดส่วนตามค่าป้าย (เหมือนจูนโปร) ถ้าเรียงจากน้อยไปมาก
     let mono = true;
     for (let i = 1; i < n; i++) if (labels[i] < labels[i - 1]) mono = false;
     const lmin = Math.min.apply(null, labels), lmax = Math.max.apply(null, labels);
     const px = labels.map((l, i) => padL + 8 + ((mono && lmax > lmin ? (l - lmin) / (lmax - lmin) : i / (n - 1 || 1)) * (gw - 16)));
     const py = (v) => padT + gh - ((v - lo) / span) * gh;
- 
+
     // เส้นกริด + แกน Y
     ctx.lineWidth = 1;
     ctx.font = '10px Arial, sans-serif';
@@ -368,7 +367,7 @@
     ctx.setLineDash([]);
     ctx.strokeStyle = '#000';
     ctx.beginPath(); ctx.moveTo(padL, padT); ctx.lineTo(padL, padT + gh); ctx.lineTo(w - padR + 8, padT + gh); ctx.stroke();
- 
+
     // ป้ายแกน X (ค่าเดิม ตั้งแนวตั้ง) กันตัวเลขซ้อนกัน
     let lastX = -99;
     const xAxis = it.axes && it.axes.z;
@@ -381,7 +380,7 @@
       ctx.fillText(valText(it, l), 0, 0);
       ctx.restore();
     });
- 
+
     // เส้นกราฟ + จุด
     ctx.strokeStyle = '#000'; ctx.lineWidth = 1.4;
     ctx.beginPath();
@@ -400,7 +399,7 @@
     });
     cv._lineGraphData = { px, padT, gh, lo, hi, n };
   }
- 
+
   /* ----- พื้นผิว 3D ----- */
   function drawSurface3D(ctx, cv, it, w, h, range) {
     cv._lineGraphData = null;
@@ -415,7 +414,7 @@
       }
       zn.push(row);
     }
- 
+
     const H = 0.6;
     const S = Math.min(w * 0.38, h * 0.42) * surf.scale;
     const cx = w / 2 + surf.panX, cy = h * 0.52 + surf.panY;
@@ -436,7 +435,7 @@
       if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
     };
     const line = (a, b) => { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); };
- 
+
     // ผนังด้านหลัง 2 ด้าน + พื้น
     const uw = (sY >= 0) ? 0.5 : -0.5;   // ผนังแกน u ที่อยู่ไกลกว่า
     const vw = (cY >= 0) ? 0.5 : -0.5;   // ผนังแกน v ที่อยู่ไกลกว่า
@@ -457,7 +456,7 @@
       line(P(t, vw, 0), P(t, vw, H));
     }
     ctx.setLineDash([]);
- 
+
     // พื้นผิว เรียงไกล -> ใกล้
     const quads = [];
     for (let r = 0; r < rows - 1; r++) for (let c = 0; c < cols - 1; c++) {
@@ -470,7 +469,7 @@
     quads.sort((a, b) => b.d - a.d);
     ctx.lineWidth = quads.length > 900 ? 0.5 : 0.8;
     quads.forEach((q) => poly(q.pts, surfColor(q.avg), '#000'));
- 
+
     // ป้ายแกน
     const corners = [[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]].map((k) => ({ u: k[0], v: k[1], p: P(k[0], k[1], 0) }));
     const near = corners.reduce((a, b) => (b.p.d < a.p.d ? b : a));
@@ -499,7 +498,7 @@
       ctx.textAlign = 'right'; ctx.fillText(txt, a.x - 6, a.y + 3);
       ctx.textAlign = 'left'; ctx.fillText(txt, b.x + 6, b.y + 3);
     }
- 
+
     // จุดที่เลือก
     if (zn[sel.r] && zn[sel.r][sel.c] != null) {
       const m = P(U(sel.c), V(sel.r), zn[sel.r][sel.c] * H);
@@ -507,7 +506,7 @@
       ctx.fillStyle = '#e00000'; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
     }
   }
- 
+
   /* --- ลากจุดบนกราฟ 2D, หมุน/ซูม 3D --- */
   function bindSurfaceDrag() {
     const cv = document.getElementById('surface3d');
@@ -515,7 +514,7 @@
     cv.style.touchAction = 'none';
     const pointers = new Map();
     let drag = null;   // { i } เมื่อกำลังลากจุดบนกราฟ 2D
- 
+
     function localXY(e) { const b = cv.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; }
     function dragTo(e) {
       const it = item(), g = cv._lineGraphData;
@@ -528,14 +527,14 @@
       renderSurface(it);
       renderCellInfo(it);
     }
- 
+
     cv.addEventListener('wheel', (e) => {
       const it = item(); if (!it || isVector(it)) return;
       e.preventDefault();
       surf.scale = Math.max(0.4, Math.min(4, surf.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
       renderSurface(it);
     }, { passive: false });
- 
+
     cv.addEventListener('pointerdown', (e) => {
       pointers.set(e.pointerId, e);
       const it = item();
@@ -555,7 +554,7 @@
       }
       if (pointers.size === 1) { surf.dragging = true; surf.lastX = e.clientX; surf.lastY = e.clientY; }
     });
- 
+
     cv.addEventListener('pointermove', (e) => {
       pointers.set(e.pointerId, e);
       if (drag) { dragTo(e); return; }
@@ -573,7 +572,7 @@
       surf.lastX = e.clientX; surf.lastY = e.clientY;
       renderSurface(it);
     });
- 
+
     const end = (e) => {
       pointers.delete(e.pointerId);
       if (pointers.size < 2) surf.pinchDist = 0;
@@ -590,57 +589,57 @@
     cv.addEventListener('pointerup', end);
     cv.addEventListener('pointercancel', end);
   }
- 
+
   /* --- ระบบลากเมาส์/สัมผัส คลุมเลือกหลายช่อง (Drag Selection) --- */
   function initGridSelection() {
     const tableWrap = document.getElementById('tableWrap');
     if (!tableWrap || tableWrap.dataset.dragBound) return;
     tableWrap.dataset.dragBound = 'true';
- 
+
     let hasDragged = false;
- 
+
     function getCoords(e) {
       const td = e.target.closest('td.cell');
       if (!td) return null;
       return { r: +td.dataset.r, c: +td.dataset.c };
     }
- 
+
     tableWrap.addEventListener('pointerdown', e => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       const coords = getCoords(e);
       if (!coords) return;
- 
+
       isSelecting = true;
       hasDragged = false;
       startCoords = coords;
       selectedRange = { minR: coords.r, maxR: coords.r, minC: coords.c, maxC: coords.c };
       sel.r = coords.r;
       sel.c = coords.c;
- 
+
       const it = item();
       if (it) renderTable(it);
     });
- 
+
     tableWrap.addEventListener('pointermove', e => {
       if (!isSelecting || !startCoords) return;
       const coords = getCoords(e);
       if (!coords) return;
- 
+
       if (coords.r !== startCoords.r || coords.c !== startCoords.c) {
         hasDragged = true;
       }
- 
+
       selectedRange = {
         minR: Math.min(startCoords.r, coords.r),
         maxR: Math.max(startCoords.r, coords.r),
         minC: Math.min(startCoords.c, coords.c),
         maxC: Math.max(startCoords.c, coords.c)
       };
- 
+
       const it = item();
       if (it) renderTable(it);
     });
- 
+
     const endSelection = e => {
       if (!isSelecting) return;
       isSelecting = false;
@@ -653,15 +652,15 @@
         }
       }
     };
- 
+
     window.addEventListener('pointerup', endSelection);
     window.addEventListener('pointercancel', endSelection);
   }
- 
+
   function bindOnce() {
     if (built) return;
     built = true;
- 
+
     document.getElementById('fBinChip').onclick = () => App.pick('bin');
     document.getElementById('fXdfChip').onclick = () => App.pick('xdf');
     document.getElementById('btnPickBin').onclick = () => App.pick('bin');
@@ -681,18 +680,18 @@
         render();
       };
     }
- 
+
     document.getElementById('btnSaveBin').onclick = saveBin;
     document.getElementById('btnGoFlash').onclick = () => App.go('flash');
- 
+
     initGridSelection();
     bindSurfaceDrag();
- 
+
     App.on('binload', render);
     App.on('binchange', () => { if (App.state.tab === 'tune') render(); });
     App.on('xdfchange', render);
   }
- 
+
   function saveBin() {
     const s = App.state;
     if (!s.bin) { App.toast('ยังไม่มีไฟล์', 'bad'); return; }
@@ -701,7 +700,7 @@
     App.download(base + '-tuned.bin', s.bin);
     App.toast('บันทึก ' + base + '-tuned.bin แล้ว', 'good');
   }
- 
+
   function mapsSheet() {
     const s = App.state;
     const rows = s.items.map((it, i) => {
@@ -719,7 +718,7 @@
       render();
     });
   }
- 
+
   /* ---------------- เมนูเครื่องมือจูน รองรับการลากคลุมเลือกหลายช่อง (Multi-cell Selection) ---------------- */
   function toolsSheet() {
     const it = item(); if (!it) return;
@@ -731,7 +730,7 @@
     const rangeText = hasRange ? 
       ` (เฉพาะช่วงที่เลือก Row ${selectedRange.minR+1}-${selectedRange.maxR+1})` : 
       ` (ทั้งตาราง)`;
- 
+
     App.sheet(
       '<div class="sh-head"><b>เครื่องมือจูนตาราง</b><button class="x" onclick="App.closeSheet()">✕</button></div>' +
       '<div class="sh-sub">เลือกคำสั่งคำนวณปรับค่า' + rangeText + '</div>' +
@@ -755,17 +754,17 @@
       '<button class="btn sm wide" id="btnToolSmooth">เกลี่ยค่าเฉลี่ยสโลป (Interpolate XY)</button>' +
       '</div>'
     );
- 
+
     document.querySelectorAll('.btnToolPct').forEach(b => b.onclick = () => {
       const pct = parseFloat(b.dataset.p);
       applyTool((v) => v * (1 + pct / 100), 'ปรับค่า ' + (pct > 0 ? '+' : '') + pct + '%');
     });
- 
+
     document.querySelectorAll('.btnToolAdd').forEach(b => b.onclick = () => {
       const add = parseFloat(b.dataset.a);
       applyTool((v) => v + add, 'ปรับค่า ' + (add > 0 ? '+' : '') + add);
     });
- 
+
     const btnReset = document.getElementById('btnToolReset');
     if (btnReset) btnReset.onclick = () => {
       App.beginEdit();
@@ -774,7 +773,7 @@
       const maxR = hasRange ? selectedRange.maxR : it.rows - 1;
       const minC = hasRange ? selectedRange.minC : 0;
       const maxC = hasRange ? selectedRange.maxC : it.cols - 1;
- 
+
       for (let r = minR; r <= maxR; r++) {
         for (let c = minC; c <= maxC; c++) {
           const ov = cellOrigVal(it, r, c);
@@ -789,7 +788,7 @@
       App.toast('คืนค่าเดิมสำเร็จ (' + count + ' ช่อง)', 'good');
       render();
     };
- 
+
     const btnSmooth = document.getElementById('btnToolSmooth');
     if (btnSmooth) btnSmooth.onclick = () => {
       App.beginEdit();
@@ -798,7 +797,7 @@
       const maxC = hasRange ? selectedRange.maxC : it.cols - 1;
       const minR = hasRange ? selectedRange.minR : 0;
       const maxR = hasRange ? selectedRange.maxR : it.rows - 1;
- 
+
       for (let c = minC; c <= maxC; c++) {
         const startVal = cellVal(it, minR, c);
         const endVal = cellVal(it, maxR, c);
@@ -816,7 +815,7 @@
       App.toast('เกลี่ยค่าสโลปสำเร็จ (' + count + ' ช่อง)', 'good');
       render();
     };
- 
+
     function applyTool(fn, label) {
       App.beginEdit();
       let count = 0;
@@ -824,7 +823,7 @@
       const maxR = hasRange ? selectedRange.maxR : it.rows - 1;
       const minC = hasRange ? selectedRange.minC : 0;
       const maxC = hasRange ? selectedRange.maxC : it.cols - 1;
- 
+
       for (let r = minR; r <= maxR; r++) {
         for (let c = minC; c <= maxC; c++) {
           const v = cellVal(it, r, c);
@@ -844,7 +843,7 @@
       render();
     }
   }
- 
+
   function reportSheet() {
     App.sheet(
       '<div class="sh-head"><b>รายงานรายการปรับแต่ง</b><button class="x" onclick="App.closeSheet()">✕</button></div>' +
@@ -870,7 +869,7 @@
     });
     list.innerHTML = html || '<div style="padding:15px;text-align:center;color:var(--dim2)">ยังไม่มีการแก้ไขค่าในตารางใดๆ</div>';
   }
- 
+
   App.registerView('tune', { render });
   App.on('binchange', () => App.updateNav());
   App.on('binload', () => setTimeout(render, 0));
