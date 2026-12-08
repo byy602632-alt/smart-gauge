@@ -752,7 +752,19 @@
     }
   }
 
+  function isMobile() { return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''); }
+
   function startConnectReal() {
+    const S = App.serial;
+    if (!S.secure()) {
+      App.toast(S.why() + ' — ดู docs/android-otg.md (ADB reverse / Chrome flag)', 'bad');
+      return;
+    }
+    /* มือถือ/OTG: ข้ามหน้าเลือก baud/ช่องทาง — ใช้ USB ที่ 10400 baud แล้วสแกนอัตโนมัติ */
+    if (isMobile() && S.usbSupported()) {
+      connectReal('usb');
+      return;
+    }
     App.chooseTransport(kind => connectReal(kind));
   }
 
