@@ -412,20 +412,34 @@
     function countText() {
       if (!fc) return 'ยังไม่มีตัวนับ';
       const c = fc.read();
-      return 'อัดสำเร็จในแอป ' + c.count + '/255 ครั้ง' + (c.last ? ' · ล่าสุด ' + fc.human() : ' · ยังไม่เคยอัด');
+      const name = (App.state && App.state.binName) || '';
+      return 'อัดสำเร็จในแอป ' + c.count + '/255 ครั้ง' + (c.last ? ' · ล่าสุด ' + fc.human() : ' · ยังไม่เคยอัด') +
+        (name ? ' · กล่องนี้ ' + fc.boxCount() + ' ครั้ง (' + name + ')' : '');
     }
     if (fc) fc.render();
 
-    if (g('btnReadFlashCount')) g('btnReadFlashCount').onclick = () => {
-      if (fc) fc.render();
-      App.toast('อ่านจำนวนอัดแล้ว — ' + countText(), 'good');
+    /* อ่านจำนวนอัดจากกล่องที่เสียบอยู่อัตโนมัติ (ถ้าเชื่อมต่อสายแล้ว) */
+    if (window.readBoxFlashCount) {
+      window.readBoxFlashCount(true).then(() => { if (fc) fc.render(); }).catch(() => { });
+    }
+
+    if (g('btnReadFlashCount')) g('btnReadFlashCount').onclick = async () => {
+      const btn = g('btnReadFlashCount');
+      if (btn) btn.disabled = true;
+      try {
+        /* 7D 01 01 03 → data[4] = จำนวนครั้งที่กล่องใบนี้ถูกอัด (คำสั่งเดียวกับ HondaECU do_get_flashcount) */
+        const n = window.readBoxFlashCount ? await window.readBoxFlashCount(false) : null;
+        if (fc) fc.render();
+        if (n !== null) App.toast('อ่านจำนวนการอัดจากกล่องแล้ว — ' + n + ' ครั้ง', 'good');
+        else if (!window.readBoxFlashCount) App.toast('ยังไม่ได้เชื่อมต่อสาย', 'bad');
+      } finally { if (btn) btn.disabled = false; }
     };
 
     if (g('btnResetFlashCount')) g('btnResetFlashCount').onclick = () => {
       if (!fc) { App.toast('ยังไม่มีตัวนับจำนวนอัด', 'bad'); return; }
       App.sheet(
         '<div class="sh-head"><b>ลบจำนวนการอัด</b><button class="x" onclick="App.closeSheet()">✕</button></div>' +
-        '<div class="note red">ตั้งตัวนับจำนวนการอัดในแอปกลับเป็น 0 — ไม่แตะข้อมูลหรือตัวนับในกล่อง ECU</div>' +
+        '<div class="note red">ตั้งตัวนับจำนวนการอัดกลับเป็น 0 ทั้งตัวนับรวมและจำนวนอัดของกล่องที่โหลดอยู่ (นับในแอป — ไม่ได้เขียนหรือลบข้อมูลใน ECU)</div>' +
         '<div class="kv"><span class="k">ตอนนี้</span><span class="v">' + countText() + '</span></div>' +
         '<div class="row" style="margin-top:12px"><button class="btn" id="fcCancel">ยกเลิก</button>' +
         '<button class="btn danger" id="fcOk">ลบจำนวนอัด</button></div>');
@@ -433,6 +447,7 @@
       document.getElementById('fcOk').onclick = () => {
         App.closeSheet();
         fc.reset();
+        fc.resetBox();
         fc.render();
         App.toast('ลบจำนวนการอัดแล้ว — 0/255 ครั้ง', 'good');
       };
@@ -517,11 +532,7 @@
     if (kind === 'serial') { chip.className = 'pill'; txt.textContent = 'ต่อสายแล้ว'; }
     else if (kind === 'demo') { chip.className = 'pill dim'; txt.textContent = 'เดโม · แตะเพื่อต่อ'; }
     else { chip.className = 'pill amber'; txt.textContent = 'หยุดชั่วคราว'; }
-    const st = document.getElementById('statusPill');
-    if (st) {
-      st.className = 'pill ' + (kind === 'serial' ? '' : 'dim');
-      st.innerHTML = '<i></i>' + (kind === 'serial' ? 'LIVE' : 'ออฟไลน์');
-    }
+    if (App.setStatusPill) App.setStatusPill(kind === 'serial');
   }
 
   async function connectSerial(kind) {
