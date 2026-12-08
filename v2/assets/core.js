@@ -41,11 +41,14 @@
   };
 
   App.sheet = function (html) {
-    $('#sheetBody').innerHTML = html;
-    $('#sheetWrap').classList.add('open');
+    const body = $('#sheetBody');
+    const wrap = $('#sheetWrap');
+    if (body) body.innerHTML = html;
+    if (wrap) wrap.classList.add('open');
   };
   App.closeSheet = function () {
-    $('#sheetWrap').classList.remove('open');
+    const wrap = $('#sheetWrap');
+    if (wrap) wrap.classList.remove('open');
   };
 
   /* ---------------- bytes / files ---------------- */
@@ -110,9 +113,7 @@
           xdfErr: s.xdfLastError || ''
         };
         localStorage.setItem(KEY, JSON.stringify(payload));
-      } catch (e) {
-        /* quota — working copy still lives in memory */
-      }
+      } catch (e) { }
     }, 320);
   };
 
@@ -132,23 +133,21 @@
       s.xdfRaw = p.xdfRaw ? App.b64ToBytes(p.xdfRaw) : null;
       s.xdfManual = !!p.xdfManual;
       s.xdfText = p.xdfText || '';
-      /* ถ้ามีไบต์ต้นฉบับให้ถอดใหม่เสมอ (ตัวถอด/ซ่อมภาษาอาจดีขึ้น) */
-      if (!s.xdfManual && s.xdfRaw && s.xdfRaw.length) {
+      if (!s.xdfManual && s.xdfRaw && s.xdfRaw.length && typeof App.decodeXdfText === 'function') {
         const d = App.decodeXdfText(s.xdfRaw);
         if (/<\s*XDFFORMAT[\s\/\>]/i.test(d.text)) s.xdfText = d.text;
-      } else if (s.xdfText) {
-        /* ไฟล์ที่เคยบันทึกไว้ตอนถอดภาษาผิด — ซ่อมให้เลยตอนเปิดแอป */
+      } else if (s.xdfText && typeof App.fixXdfLanguage === 'function') {
         s.xdfText = App.fixXdfLanguage(s.xdfText);
       }
       s.scanOnly = !!p.scanOnly;
       s.mapIdx = p.mapIdx || 0;
       s.xdfLocked = p.xdfLockName ? { name: p.xdfLockName, size: p.xdfLockSize || 0, magic: p.xdfLockMagic || '', enc: '' } : null;
       s.xdfLastError = p.xdfErr || '';
-      if (s.xdfText) {
+      if (s.xdfText && typeof Xdf !== 'undefined') {
         try {
           s.xdf = Xdf.parse(s.xdfText);
           Xdf.resolve(s.xdf, bin);
-          s.items = s.xdf.items.filter(i => i.kind !== 'flag' || true);
+          s.items = s.xdf.items.filter(() => true);
           s.scanOnly = s.items.length === 0;
           if (s.scanOnly) s.items = Xdf.autoScan(bin);
         } catch (e) {
@@ -156,7 +155,7 @@
           s.items = Xdf.autoScan(bin);
           s.scanOnly = true;
         }
-      } else {
+      } else if (typeof Xdf !== 'undefined') {
         s.items = Xdf.autoScan(bin);
         s.scanOnly = true;
       }
@@ -177,12 +176,14 @@
   };
 
   App.changedBytes = function () {
-    return App.state.bin && App.state.orig ? Xdf.diffBytes(App.state.bin, App.state.orig) : 0;
+    return App.state.bin && App.state.orig && typeof Xdf !== 'undefined'
+      ? Xdf.diffBytes(App.state.bin, App.state.orig)
+      : 0;
   };
 
   App.itemsChanged = function () {
     const s = App.state;
-    if (!s.bin || !s.orig) return 0;
+    if (!s.bin || !s.orig || typeof Xdf === 'undefined') return 0;
     let n = 0;
     s.items.forEach(it => {
       it.changed = Xdf.scanChangeCount(it, s.bin, s.orig, s.xdf);
@@ -248,7 +249,7 @@
   /* ---------------- load bin / xdf ---------------- */
   App.rebuildItems = function () {
     const s = App.state;
-    if (!s.bin) { s.items = []; return; }
+    if (!s.bin || typeof Xdf === 'undefined') { s.items = []; return; }
     if (s.xdf) {
       Xdf.resolve(s.xdf, s.bin);
       s.items = s.xdf.items;
@@ -265,14 +266,49 @@
     App.itemsChanged();
   };
 
+  App.baseline = (function () {
+    const keyOf = (size) => 'ecu.baseline.' + size;
+    function toB64(bytes) {
+      let s = ''; const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(s);
+    }
+    function fromB64(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    return {
+      has: function (size) { try { return !!localStorage.getItem(keyOf(size)); } catch (e) { return false; } },
+      save: function (bytes) {
+        try { localStorage.setItem(keyOf(bytes.length), toB64(bytes)); return true; }
+        catch (e) { App.toast('บันทึกต้นฉบับไม่สำเร็จ (พื้นที่เต็ม?)', 'bad'); return false; }
+      },
+      load: function (size) {
+        try { const b64 = localStorage.getItem(keyOf(size)); return b64 ? fromB64(b64) : null; }
+        catch (e) { return null; }
+      },
+      clear: function (size) { try { localStorage.removeItem(keyOf(size)); } catch (e) { } },
+      keyOf: keyOf,
+    };
+  })();
+
   App.setBin = function (bytes, name) {
     const s = App.state;
     if (!bytes || bytes.length < 512) {
       App.toast('ไฟล์เล็กเกินไป — ต้องเป็นไฟล์ ECU (.bin)', 'bad');
       return false;
     }
+    const keepOrig = s.orig && s.orig.length === bytes.length;
     s.bin = new Uint8Array(bytes);
-    s.orig = new Uint8Array(bytes);
+    if (!keepOrig) {
+      // ลองใช้ต้นฉบับที่บันทึกไว้ (stock) ถ้าขนาดตรงกัน → แสดงจำนวนไบต์ที่ต่างทันที
+      const base = App.baseline.load(bytes.length);
+      s.orig = base && base.length === bytes.length ? base : new Uint8Array(bytes);
+    }
     s.binName = name || 'ecu.bin';
     s.undo = []; s.redo = [];
     s.mapIdx = 0;
@@ -340,7 +376,6 @@
     App.toast('ไฟล์ XDF ถูกล็อก/เข้ารหัส — ใช้โหมดสแกนแทน (ดูรายงาน)', 'bad');
   };
 
-  /* ใช้รายการแมพที่ผู้ใช้กำหนด (สร้าง XDF XML ของตัวเอง แล้ว parse กลับเข้าระบบเดิม) */
   App.applyUserItems = function (items, title, name) {
     const s = App.state;
     if (!s.bin) { App.toast('ต้องโหลดไฟล์ .bin ก่อน', 'bad'); return false; }
@@ -356,7 +391,6 @@
     return App.setXdf(xml, name || 'user-defined.xdf');
   };
 
-  /* ส่งออกคำนิยามปัจจุบันเป็น XDF แบบ XML (เปิดต่อใน TunerPro ได้ถ้าเป็นรูปแบบมาตรฐาน) */
   App.exportXdf = function () {
     const s = App.state;
     if (!s.bin) { App.toast('ต้องโหลดไฟล์ .bin ก่อน', 'bad'); return; }
@@ -403,8 +437,8 @@
     }
     return out.join(' ');
   };
+
   /* ---------------- ตัวช่วยเรื่องภาษา/encoding ---------------- */
-  /* ตารางแปลงตัวอักษรกลับเป็นไบต์ สำหรับ single-byte encoding ที่เบราว์เซอร์ถอดได้ */
   const SINGLE_BYTE_REV = (function () {
     const maps = {};
     ['windows-1252', 'windows-874', 'iso-8859-11', 'macintosh'].forEach(enc => {
@@ -425,9 +459,6 @@
     return maps;
   })();
 
-  /* วัดว่า “อ่านเป็นคำไทยได้กี่คำ” — ใช้ตัดสินระหว่าง encoding/การซ่อม
-     (ไม่นับตัวอักษร ASCII เพราะ XML ทุกตัวเลือกมีเท่ากัน) */
-  /* คำที่พบบ่อยในไฟล์จูน — ใช้เป็นหลักฐานว่า “ข้อความนี้เป็นภาษาไทยจริง” */
   const THAI_WORDS = ['ปรับ', 'แต่ง', 'ตั้ง', 'น้ำมัน', 'จุด', 'ระเบิด', 'รอบ', 'เดิน', 'เบา',
     'องศา', 'แผนที่', 'ตาราง', 'ฉีด', 'อากาศ', 'อุณหภูมิ', 'แก้', 'เพิ่ม', 'ลด', 'ค่า',
     'เครื่อง', 'ยนต์', 'ไฟ', 'แก๊ส', 'โหลด', 'ความ', 'เร็ว', 'เกียร์', 'ทด', 'เฟือง',
@@ -457,9 +488,7 @@
       thai += m[0].length;
     }
     const bad = (t.match(/\uFFFD/g) || []).length;
-    /* ตัวอักษรแปลก ๆ (Latin-1 ส่วนขยาย, เครื่องหมายวรรคตอนพิเศษ) = สัญญาณข้อความเพี้ยน */
     const odd = (t.match(/[\u0080-\u02FF\u2000-\u206F\u20A0-\u20CF]/g) || []).length;
-    /* ตรวจคำจากตัวอย่างต้นข้อความเพื่อความเร็ว (พอต่อการแยกแยะ) */
     const hits = thai > 0 ? wordHits(t.length > 3000 ? t.slice(0, 3000) : t) : 0;
     const sc = hits * 5000 + runs * 100 + thai - bad * 80 - odd * 30;
     if (SCORE_CACHE.size > 80) SCORE_CACHE.clear();
@@ -481,8 +510,6 @@
     try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { return null; }
   }
 
-  /* ซ่อมข้อความที่ถูกเข้ารหัสซ้อน (mojibake) เช่น Â»Ã‘Âº... → ปรับ...
-     วิธี: แปลงกลับเป็นไบต์แบบ cp1252 แล้วลองถอดเป็น UTF-8/TIS-620 ซ้ำจนกว่าจะดีที่สุด */
   App.repairMojibake = function (text, maxPasses) {
     let cur = text;
     let curScore = thaiScore(text);
@@ -490,7 +517,6 @@
     const visited = {};
     visited[cur] = 1;
     for (let i = 0; i < (maxPasses || 3); i++) {
-      /* 1) ถ้าไบตต์ที่แปลงกลับเป็น UTF-8 ที่ถูกต้อง = ถอดซ้อนมาแล้วหนึ่งชั้นแน่นอน → ใช้เลย */
       let pick = null;
       Object.keys(SINGLE_BYTE_REV).forEach(enc => {
         const bytes = encodeBytes(cur, SINGLE_BYTE_REV[enc]);
@@ -501,7 +527,6 @@
         if (!pick || sc > pick.score) pick = { text: u8, score: sc };
       });
       if (!pick) {
-        /* 2) ไม่มี UTF-8 ที่ถูกต้อง → ลองถอดเป็น TIS-620/cp1252 แล้วเลือกที่อ่านเป็นคำไทยได้ */
         Object.keys(SINGLE_BYTE_REV).forEach(enc => {
           const bytes = encodeBytes(cur, SINGLE_BYTE_REV[enc]);
           if (!bytes) return;
@@ -510,7 +535,6 @@
             try { t = new TextDecoder(d).decode(bytes); } catch (e) { return; }
             if (t === cur || visited[t]) return;
             const sc = thaiScore(t);
-            /* ต้องได้ “คำไทย” จริง (มีพยางค์ติดกัน) ไม่ใช่แค่เครื่องหมายวรรณยุกต์หลงมา */
             if (sc < 100) return;
             if (sc > curScore && (!pick || sc > pick.score)) pick = { text: t, score: sc };
           });
@@ -526,7 +550,6 @@
     return { text: cur, score: curScore, passes: passes };
   };
 
-  /* ซ่อมอัตโนมัติเฉพาะเมื่อเห็นผลชัดว่าเป็นข้อความเพี้ยน (มีคำไทยยาว ๆ หลังซ่อม) */
   App.repairIfNeeded = function (text) {
     if (!text || /[\u0E00-\u0E7F]/.test(text)) return text;
     const r = App.repairMojibake(text);
@@ -534,7 +557,6 @@
     return text;
   };
 
-  /* ตารางถอดไบต์เดียวเป็นอักษร (windows-874/TIS-620) ใช้แปลง numeric entity กลับเป็นไทย */
   const WIN874_DECODE = (function () {
     try {
       const all = new Uint8Array(256);
@@ -543,7 +565,6 @@
     } catch (e) { return null; }
   })();
 
-  /* XDF จาก TunerPro มักเก็บชื่อไทยเป็น &#205; (รหัสไบต์ TIS-620) — แปลงกลับเป็นอักษรไทย */
   App.decodeNumericRefs = function (text) {
     if (!text || !WIN874_DECODE || text.indexOf('&#') < 0) return text;
     const out = text.replace(/&#(?:x([0-9a-fA-F]{1,4})|(\d{1,5}));/g, (m, hex, dec) => {
@@ -556,7 +577,6 @@
     return thaiScore(out) > thaiScore(text) + 50 ? out : text;
   };
 
-  /* รวมทุกวิธีซ่อมภาษา: entity → ซ่อมซ้อนทีละบรรทัด (เฉพาะบรรทัดที่ยังไม่มีอักษรไทย) */
   App.fixXdfLanguage = function (text) {
     if (!text) return text;
     let t = App.decodeNumericRefs(text);
@@ -571,14 +591,12 @@
     return t;
   };
 
-  /* ข้อความดูเหมือนถูกเข้ารหัสซ้อน (ไม่มีอักษรไทยเลย แต่มีตัวอักษร Latin-1 เกลื่อน) */
   App.looksGarbled = function (text) {
     if (!text || /[\u0E00-\u0E7F]/.test(text)) return false;
     const bad = (text.match(/[\u00A0-\u00FF]/g) || []).length;
     return bad >= 8;
   };
 
-  /* รายการตัวเลือกภาษา/การซ่อมข้อความ สำหรับให้ผู้ใช้เลือกเอง */
   App.xdfVariants = function () {
     const s = App.state;
     const out = [];
@@ -617,7 +635,6 @@
     return out;
   };
 
-  /* หน้าเลือกภาษา: โชว์ตัวอย่างชื่อตารางของแต่ละตัวเลือกให้กดเลือก */
   App.encodingSheet = function () {
     const s = App.state;
     const variants = App.xdfVariants();
@@ -646,8 +663,6 @@
     if (rl) rl.onclick = () => { App.closeSheet(); App.pick('xdf'); };
   };
 
-  /* แปลงไบต์ XDF เป็นข้อความโดยไม่ให้ภาษาเพี้ยน
-     ลำดับ: BOM → UTF-8 แบบเข้ม → encoding ที่ประกาศใน XML → เดาจากรูปคำ (ไทย/ละติน) */
   function decodeXdfBytes(bytes) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
     const decode = (enc, slice) => {
@@ -664,13 +679,11 @@
       return { text: decode('utf-16be', u8.subarray(2)) || '', enc: 'utf-16be' };
     }
 
-    /* ชื่อ encoding ที่ประกาศไว้ในหัวไฟล์ (อ่านเฉพาะไบต์ ASCII) */
     let prolog = '';
     for (let i = 0; i < Math.min(u8.length, 512); i++) prolog += String.fromCharCode(u8[i]);
     const m = prolog.match(/<\?xml[^>]*?encoding\s*=\s*["']([A-Za-z0-9._:\-]+)["']/);
     const declared = m ? m[1].toLowerCase() : '';
 
-    /* ถ้าถอดเป็น UTF-8 ได้ทั้งไฟล์ (ไม่มีไบต์เสีย) = UTF-8 แน่นอน */
     let strict = null;
     try { strict = new TextDecoder('utf-8', { fatal: true }).decode(u8); } catch (e) { strict = null; }
     if (strict != null && strict.indexOf('\uFFFD') < 0) return { text: strict, enc: 'utf-8' };
@@ -702,7 +715,6 @@
     return out;
   };
 
-  /* ปุ่มซ่อมภาษา: ใช้กับคำนิยามที่โหลด/บันทึกค้างไว้แล้ว */
   App.repairXdfText = function () {
     const s = App.state;
     if (!s.xdfText) { App.toast('ยังไม่มีคำนิยาม XDF ที่โหลดไว้', 'bad'); return false; }
@@ -741,7 +753,7 @@
 
   /* ---------------- checksums / summary ---------------- */
   App.checksums = function (bytes) {
-    if (!bytes) return null;
+    if (!bytes || typeof Xdf === 'undefined') return null;
     const end = bytes.length - 1;
     return {
       sum8: Xdf.sum8(bytes, 0, end),
@@ -752,7 +764,7 @@
 
   App.mapValueRange = function (item) {
     const s = App.state;
-    if (!s.bin) return { min: 0, max: 1 };
+    if (!s.bin || typeof Xdf === 'undefined') return { min: 0, max: 1 };
     let min = Infinity, max = -Infinity;
     for (let r = 0; r < item.rows; r++) {
       for (let c = 0; c < item.cols; c++) {
@@ -800,12 +812,14 @@
   App.registerView = function (name, obj) { App.views[name] = obj; };
 
   App.go = function (name) {
+    const prev = App.state.tab;
     App.state.tab = name;
     $$('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + name));
     const back = $('#btnBack');
     if (back) back.hidden = name === 'home';
     const wrap = $('.scroller');
     if (wrap) wrap.scrollTop = 0;
+    App.emit('tabchange', { from: prev, to: name });
     const v = App.views[name];
     if (v && v.render) v.render();
     App.closeSheet();
@@ -820,19 +834,18 @@
 
   /* ---------------- transport: USB serial + Bluetooth LE (shared) ---------------- */
   const BLE_UUID = {
-    nus: ['6e400001-b5a0-f393-e0a9-e3a5e5e8f2e0', '6e400002-b5a0-f393-e0a9-e3a5e5e8f2e0', '6e400003-b5a0-f393-e0a9-e3a5e5e8f2e0'], // Nordic UART (ESP32/nRF)
-    ffe0: [0xFFE0, 0xFFE1, 0xFFE1],                                                                                              // HM-10 / JDY style
+    nus: ['6e400001-b5a0-f393-e0a9-e3a5e5e8f2e0', '6e400002-b5a0-f393-e0a9-e3a5e5e8f2e0', '6e400003-b5a0-f393-e0a9-e3a5e5e8f2e0'],
+    ffe0: [0xFFE0, 0xFFE1, 0xFFE1],
     spp: ['0000abf0-0000-1000-8000-00805f9b34fb', '0000abf1-0000-1000-8000-00805f9b34fb', '0000abf2-0000-1000-8000-00805f9b34fb']
   };
   const isIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent || '') ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
-  /* ทำให้ BLE หน้าตาเหมือน SerialPort (readable/writable/open/close) เพื่อให้โค้ดเดิมใช้ต่อได้ */
   function makeBlePort(device, server, rxChar, txChar) {
     let onNotify = null, closed = false;
     const port = {
       kind: 'ble', device: device, readable: null, writable: null,
-      open: async function () { /* เปิดแล้วตอน requestDevice */ },
+      open: async function () { },
       close: async function () {
         closed = true;
         try { if (txChar) { txChar.removeEventListener('characteristicvaluechanged', onNotify); await txChar.stopNotifications(); } } catch (e) { }
@@ -857,7 +870,7 @@
     const canNoResp = !!rxChar.properties.writeWithoutResponse && typeof rxChar.writeValueWithoutResponse === 'function';
     port.writable = new WritableStream({
       write: async function (chunk) {
-        const CH = 20; // MTU ค่าเริ่มต้น 23 → payload 20 ไบต์ ใช้ได้กับทุกอุปกรณ์
+        const CH = 20;
         for (let i = 0; i < chunk.length; i += CH) {
           const part = chunk.slice(i, i + CH);
           if (canNoResp) await rxChar.writeValueWithoutResponse(part);
@@ -880,7 +893,7 @@
         const w = await svc.getCharacteristic(u[1]);
         const n = (u[2] === u[1]) ? w : await svc.getCharacteristic(u[2]);
         rx = w; tx = n; break;
-      } catch (e) { /* ลองชุดถัดไป */ }
+      } catch (e) { }
     }
     if (!rx || !tx) {
       try { server.disconnect(); } catch (e) { }
@@ -892,14 +905,19 @@
     return makeBlePort(device, server, rx, tx);
   }
 
-  /* ---------------- จำนวนครั้งการอัดไฟล์ (Flash Counter) ----------------
-     นับทุกครั้งที่อัดสำเร็จจากแอปนี้ เก็บไว้ในเครื่อง (localStorage)
-     ใช้กับการ์ด "จำนวนครั้งการอัดไฟล์" และปุ่มอ่าน/ลบจำนวนอัด */
+  /* ป้ายสถานะมุมขวาบน — เขียว = ต่อสายแล้ว, เทา = ออฟไลน์ */
+  App.setStatusPill = function (online, text) {
+    const st = document.getElementById('statusPill');
+    if (!st) return;
+    st.className = 'pill' + (online ? '' : ' dim');
+    st.innerHTML = '<i></i>' + (text || (online ? 'ออนไลน์' : 'ออฟไลน์'));
+  };
+
   App.flashCount = (function () {
-    const KEY = 'ecu.flashcount.v1';
+    const fkey = 'ecu.flashcount.v1';
     let data = { count: 0, last: '', byName: {} };
     try {
-      const raw = JSON.parse(localStorage.getItem(KEY) || 'null');
+      const raw = JSON.parse(localStorage.getItem(fkey) || 'null');
       if (raw && typeof raw === 'object') {
         data.count = Math.max(0, Math.min(255, Number(raw.count) || 0));
         data.last = typeof raw.last === 'string' ? raw.last : '';
@@ -915,15 +933,28 @@
       return p(d.getDate()) + '/' + p(d.getMonth() + 1) + '/' + d.getFullYear() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
     }
 
+    function binName() { return (App.state && App.state.binName) || ''; }
+
     function render() {
       const val = document.getElementById('flashCountVal');
       const txt = document.getElementById('flashCountText');
+      const box = document.getElementById('flashBoxText');
+      const name = binName();
       if (val) val.textContent = data.count + ' ครั้ง';
       if (txt) txt.textContent = data.count + '/255 ครั้ง' + (data.last ? ' · ล่าสุด ' + human(data.last) : ' · ยังไม่เคยอัด');
+      if (box) {
+        if (data.ecuBox && data.ecuBox.count != null) {
+          box.textContent = data.ecuBox.count + ' ครั้ง (อ่านจากกล่องที่เสียบอยู่)' +
+            (data.ecuBox.ecm ? ' · ECM ' + data.ecuBox.ecm : '') +
+            (data.ecuBox.at ? ' · ' + human(data.ecuBox.at) : '');
+        } else {
+          box.textContent = '— ยังไม่ได้อ่านจากกล่อง (เชื่อมต่อสายแล้วกด “อ่านจำนวนอัด”)';
+        }
+      }
     }
 
     function save() {
-      try { localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) { }
+      try { localStorage.setItem(fkey, JSON.stringify(data)); } catch (e) { }
       render();
     }
 
@@ -940,8 +971,31 @@
         save();
         return data.count;
       },
+      boxCount: function (name) { return data.byName[name || binName() || 'ecu'] || 0; },
+      /* ค่าจริงที่อ่านจากกล่องด้วยคำสั่ง HondaECU: 7D 01 01 03 → data[4] */
+      setBox: function (n, ecm) {
+        const v = Math.max(0, Math.min(255, Number(n) || 0));
+        const name = binName();
+        /* sync ตัวนับในแอปให้ตรงกับกล่องจริง เมื่ออ่านจากกล่องสำเร็จ */
+        data.count = v;
+        if (name) data.byName[name] = v;
+        data.ecuBox = {
+          ecm: (ecm != null && ecm !== '') ? String(ecm) : (data.ecuBox && data.ecuBox.ecm) || '',
+          name: name,
+          count: v,
+          at: new Date().toISOString()
+        };
+        save();
+        return v;
+      },
       reset: function () {
         data = { count: 0, last: '', byName: {} };
+        save();
+        return 0;
+      },
+      resetBox: function (name) {
+        delete data.byName[name || binName() || 'ecu'];
+        data.ecuBox = null;
         save();
         return 0;
       },
@@ -953,12 +1007,11 @@
   App.serial = {
     baud: function () { try { const v = parseInt(localStorage.getItem('ecu.baud'), 10); return v > 0 ? v : 10400; } catch (e) { return 10400; } },
     setBaud: function (v) { try { localStorage.setItem('ecu.baud', String(v)); } catch (e) { } },
-    onBytes: null, port: null, lastPort: null, reader: null, open: false, onLine: null, onClose: null, buffer: '', kind: '',
+    onBytes: null, owner: '', port: null, lastPort: null, reader: null, open: false, onLine: null, onClose: null, buffer: '', kind: '',
     usbSupported: function () { return typeof navigator !== 'undefined' && 'serial' in navigator; },
     bleSupported: function () { return typeof navigator !== 'undefined' && 'bluetooth' in navigator; },
     supported: function () { return this.usbSupported() || this.bleSupported(); },
     secure: function () { return typeof window === 'undefined' || window.isSecureContext !== false; },
-    /* เหตุผลที่ใช้ไม่ได้ — ข้อความภาษาไทยบอกวิธีแก้ */
     why: function () {
       if (!this.secure()) return 'ต้องเปิดแอปผ่าน https:// (หรือ localhost) เบราว์เซอร์จึงจะอนุญาตให้ต่อ USB/บลูทูธ';
       if (isIOS()) return 'iPhone/iPad (Safari, Chrome) ไม่รองรับ USB/บลูทูธจากเว็บ — ใช้แอปเบราว์เซอร์ Bluefy หรือเปิดบนมือถือ Android (Chrome) / คอมพิวเตอร์';
@@ -967,14 +1020,13 @@
     available: function () { return this.secure() && this.supported(); },
     friendly: function (e) {
       const n = e && e.name, m = (e && e.message) || String(e);
-      if (n === 'NotFoundError') return null;                 /* ผู้ใช้กดยกเลิก */
+      if (n === 'NotFoundError') return null;
       if (n === 'SecurityError') return 'เบราว์เซอร์ไม่อนุญาต — ต้องเปิดผ่าน https:// และกดปุ่มเอง';
       if (n === 'NetworkError' || /Failed to open|GATT|Connection/i.test(m))
         return 'เปิดพอร์ตไม่ได้ — ตรวจสาย OTG/ให้สิทธิ์ USB ปิดแอปอื่นที่ใช้พอร์ตอยู่ แล้วลองใหม่';
       if (n === 'InvalidStateError') return 'พอร์ตถูกใช้งานอยู่ — ตัดการเชื่อมต่อก่อน แล้วลองใหม่';
       return m;
     },
-    /* ต้องเรียกจากการกดปุ่มโดยตรง (user gesture) — จึงขอพอร์ตก่อนทำอย่างอื่น */
     requestPort: async function (kind) {
       if (!this.secure()) throw new Error(this.why());
       if (kind === 'ble') {
@@ -985,11 +1037,13 @@
       return navigator.serial.requestPort();
     },
     curBaud: 0, _loopP: null, _wq: null,
-    /* เปิดพอร์ตที่มีอยู่แล้ว (ใช้ร่วมกันทุกทาง) — ถ้าเปิดอยู่แล้วที่พอร์ต/บอดเรตเดียวกันจะใช้ต่อเลย ไม่ปิดแล้วเปิดใหม่ */
-    openPort: async function (port, baud, kind, onLine) {
+    openPort: async function (port, baud, kind, onLine, owner) {
       baud = baud || this.baud();
+      kind = kind || this.kind || (port && port.kind === 'ble' ? 'ble' : 'usb');
       if (this.open && this.port === port && this.curBaud === baud) {
         if (onLine) this.onLine = onLine;
+        if (owner) this.owner = owner;
+        App.emit('portowner', { owner: this.owner, port: this.port, baud: this.curBaud });
         return port;
       }
       if (this.open || this.port) await this.disconnect();
@@ -999,25 +1053,49 @@
       }
       this.port = port; this.kind = kind; this.curBaud = baud;
       this.open = true; this.onLine = onLine || null; this.buffer = '';
+      if (owner) this.owner = owner;
       this.loop();
+      App.emit('portowner', { owner: this.owner, port: this.port, baud: this.curBaud });
       return port;
     },
-    connect: async function (baud, onLine, kind) {
+    connect: async function (baud, onLine, kind, owner) {
       kind = kind || (this.usbSupported() ? 'usb' : 'ble');
-      const port = await this.requestPort(kind);               /* ขอพอร์ตก่อน เพื่อให้ยังนับเป็นการกดปุ่ม */
-      return this.openPort(port, baud, kind, onLine);
+      const port = await this.requestPort(kind);
+      return this.openPort(port, baud, kind, onLine, owner);
     },
-    /* พอร์ต USB ที่เคยอนุญาตไว้แล้ว — เปิดได้เองโดยไม่ต้องกดเลือกใหม่ */
+    claim: async function (owner, baud, onBytes, onLine) {
+      const targetBaud = baud || this.baud();
+      if (this.open && this.port) {
+        this.owner = owner || '';
+        this.onBytes = onBytes || null;
+        if (onLine) this.onLine = onLine;
+        if (this.curBaud !== targetBaud && this.kind !== 'ble') {
+          this.setBaud(targetBaud);
+          await this.openPort(this.port, targetBaud, this.kind, this.onLine, this.owner);
+          this.onBytes = onBytes || null;
+        } else {
+          App.emit('portowner', { owner: this.owner, port: this.port, baud: this.curBaud });
+        }
+        return this.port;
+      }
+      const known = this.lastPort || await this.knownPort();
+      if (known) {
+        const p = await this.openPort(known, targetBaud, known.kind || 'usb', onLine, owner);
+        this.onBytes = onBytes || null;
+        return p;
+      }
+      return null;
+    },
     knownPort: async function () {
       if (!this.usbSupported() || !this.secure()) return null;
       if (this.lastPort) return this.lastPort;
       try { const l = await navigator.serial.getPorts(); return l.length ? l[0] : null; } catch (e) { return null; }
     },
-    autoOpen: async function (baud, onLine) {
+    autoOpen: async function (baud, onLine, owner) {
       if (this.open) return this.port;
       const port = await this.knownPort();
       if (!port) return null;
-      try { return await this.openPort(port, baud, 'usb', onLine); } catch (e) { return null; }
+      try { return await this.openPort(port, baud, 'usb', onLine, owner); } catch (e) { return null; }
     },
     loop: function () {
       const self = this;
@@ -1027,9 +1105,6 @@
         const port = self.port;
         let ended = false, errs = 0;
         try {
-          /* BREAK / Framing / Parity / BufferOverrun เป็นข้อผิดพลาดที่กู้คืนได้ — port.readable จะกลายเป็นสตรีมใหม่
-             จึงต้องวนขอ reader ใหม่แล้วอ่านต่อ (เดิมจับ error แล้วถือว่าสายหลุด ทำให้หลัง BREAK แรกไม่รับอะไรอีกเลย)
-             ส่วนสายหลุดจริง port.readable จะเป็น null แล้วออกจากลูปเอง */
           while (!ended && self.open && self.port === port && port.readable) {
             const reader = port.readable.getReader();
             self.reader = reader;
@@ -1051,7 +1126,7 @@
             } catch (e) {
               self.dbg.errs = self.dbg.errs.concat((e && e.name) || 'err').slice(-4);
               if (typeof console !== 'undefined') console.warn('[serial] read error', e && e.name, e && e.message);
-              if (++errs > 50) ended = true;            /* error ซ้ำๆ โดยไม่มีข้อมูลเลย = พังจริง */
+              if (++errs > 50) ended = true;
               else await new Promise(r => setTimeout(r, 5));
             } finally {
               try { reader.releaseLock(); } catch (e) { }
@@ -1060,13 +1135,14 @@
           }
         } finally {
           self.dbg.end = ended ? 'stream done/errors' : !self.open ? 'closed' : self.port !== port ? 'port changed' : !port.readable ? 'readable=null' : '?';
-          /* อุปกรณ์หลุดเอง (ไม่ได้กดตัดการเชื่อมต่อ) */
-          if (self.open && self.port === port) { self.open = false; self.port = null; if (self.onClose) self.onClose('unplug'); }
+          if (self.open && self.port === port) {
+            self.open = false; self.port = null; self.owner = '';
+            if (self.onClose) self.onClose('unplug');
+          }
         }
       })();
       return this._loopP;
     },
-    /* เขียนทีละคำสั่งตามลำดับ ไม่ให้ตัวเขียนซ้อนกัน (writer ล็อกอยู่ทีละตัว) */
     writeBytes: function (arr) {
       const self = this;
       const run = async function () {
@@ -1083,21 +1159,20 @@
       const port = this.port, loopP = this._loopP;
       this.open = false;
       try { if (this.reader) await this.reader.cancel(); } catch (e) { }
-      /* ต้องรอให้ลูปอ่านปล่อย reader ก่อน ไม่งั้น port.close() จะล้มเหลวและพอร์ตค้างเปิดอยู่ */
       try { if (loopP) await Promise.race([loopP, new Promise(r => setTimeout(r, 1500))]); } catch (e) { }
       try { if (this._wq) await Promise.race([this._wq, new Promise(r => setTimeout(r, 500))]); } catch (e) { }
       try { if (port) await port.close(); } catch (e) { }
-      this.port = null; this.curBaud = 0; this.onBytes = null;
+      this.port = null; this.curBaud = 0; this.onBytes = null; this.owner = '';
+      App.setStatusPill(false);
       if (this.onClose) this.onClose('manual');
     }
   };
-  /* เสียบสาย/ถอดสาย → แจ้งทั้งแอป */
+
   if (typeof navigator !== 'undefined' && 'serial' in navigator) {
     navigator.serial.addEventListener('connect', function () { document.dispatchEvent(new CustomEvent('serial-plugged')); });
     navigator.serial.addEventListener('disconnect', function () { document.dispatchEvent(new CustomEvent('serial-unplugged')); });
   }
 
-  /* เลือกช่องทางเชื่อมต่อ: USB หรือ บลูทูธ — ถ้ามีแบบเดียวก็ไปต่อเลย */
   App.chooseTransport = function (cb) {
     const S = App.serial;
     if (!S.secure() || !S.supported()) { App.toast(S.why(), 'bad'); return; }
@@ -1128,13 +1203,15 @@
     if (bl) bl.onclick = () => { App.closeSheet(); cb('ble'); };
   };
 
-  /* ---------------- boot ---------------- */
   function bindShell() {
     const back = $('#btnBack');
     if (back) back.onclick = () => App.go('home');
-    $('#sheetWrap').addEventListener('click', (e) => {
-      if (e.target.id === 'sheetWrap' || e.target.classList.contains('scrim')) App.closeSheet();
-    });
+    const wrap = $('#sheetWrap');
+    if (wrap) {
+      wrap.addEventListener('click', (e) => {
+        if (e.target.id === 'sheetWrap' || e.target.classList.contains('scrim')) App.closeSheet();
+      });
+    }
     const binInput = $('#binInput');
     const xdfInput = $('#xdfInput');
     if (binInput) binInput.addEventListener('change', e => {
