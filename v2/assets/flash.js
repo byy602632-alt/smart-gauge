@@ -4,54 +4,17 @@
 (function () {
   'use strict';
 
+  const BUILD = 'r6-baud-scan';
   const BLOCK = 256;
   let link = null;
   let mode = 'demo';
   let running = false;
   let built = false;
+  /* สถานะสำหรับ “อัดในพื้นหลัง” — จำ progress/log ไว้แม้ออกจากหน้าอัดไฟล์ */
+  const flashProgress = { pct: 0, bytes: 0, total: 0 };
+  const flashLogBuffer = [];
   let holdTimer = 0, holdStart = 0;
-
-  /* ---------------- Honda 110cc-160cc K-Line Flash Config ----------------
-     ปรับเฟรมและลำดับคำสั่งตามรหัสกล่อง / bootloader ของรถแต่ละรุ่น
-     หมายเหตุ: กล่อง PGM-FI แต่ละรหัสมีลำดับปลุก/ปลดล็อก/เขียนต่างกัน
-     ควรยืนยันคำสั่งเฉพาะรุ่นก่อนส่งคำสั่งลบหรือเขียนหน่วยความจำจริง */
-  const HONDA_FLASH_CFG = {
-    baud: 10400,
-    wakeLowMs: 70,
-    wakeHighMs: 130,
-    wakeFrames: [
-      [0xFE, 0x04, 0x72, 0x8C],
-      [0x2C, 0x54, 0x4E, 0x23],
-      [0x2C, 0x41, 0x4E, 0x23]
-    ],
-    initFrame: [0x72, 0x05, 0x00, 0xF0, 0x99],
-    infoCmd: [0x72, 0x05, 0x00, 0xF0, 0x99],
-    /* ใส่ฟังก์ชันสร้างเฟรมจริงของรุ่นกล่องเมื่อต้องการเขียนหน่วยความจำจริง:
-       - buildEraseFrame(sizeBytes): คืนค่า Array ของไบต์คำสั่งลบช่วงหน่วยความจำ
-       - buildWriteFrame(addr, chunkUint8): คืนค่า Array ของไบต์คำสั่งเขียนบล็อก
-       - buildReadFrame(addr, len): คืนค่า Array ของไบต์คำสั่งอ่านกลับเพื่อตรวจไบต์
-       - buildResetFrame(): คืนค่า Array ของไบต์คำสั่งรีเซ็ตกล่อง
-       - isValidAck(respBytes, stage): คืนค่า true เมื่อเป็นคำตอบยืนยันที่ถูกต้องของขั้นนั้น */
-    buildEraseFrame: null,
-    buildWriteFrame: null,
-    buildReadFrame: null,
-    buildResetFrame: null,
-    isValidAck: null
-  };
-
-  const stepNames = ['check', 'connect', 'erase', 'write', 'verify', 'reset'];
-  const stepText = {
-    check: 'sCheck',
-    connect: 'sConnect',
-    erase: 'sErase',
-    write: 'sWrite',
-    verify: 'sVerify',
-    reset: 'sReset'
-  };
-
-  const $id = id => document.getElementById(id);
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const hexs = a => Array.from(a).map(b => (b < 16 ? '0' : '') + b.toString(16)).join(' ').toUpperCase();
+  let baudOverride = 0;
 
   function twosComplementByte(bytes) {
     const sum = bytes.reduce((acc, b) => (acc + b) & 0xFF, 0);
@@ -66,6 +29,153 @@
     if (!bytes || !bytes.length) return false;
     return bytes.reduce((acc, b) => (acc + b) & 0xFF, 0) === 0;
   }
+
+  function buildHondaMsg(mtype, data) {
+    const m = Array.from(mtype || []);
+    const d = Array.from(data || []);
+    const len = 2 + m.length + d.length;
+    const body = m.concat([len & 0xFF], d);
+    return withTwosSum(body);
+  }
+
+  function hondaSum8HighByte(bytes) {
+    let sum = 0;
+    for (const b of bytes) sum += b;
+    return (0xFF - ((sum - 1) >> 8)) & 0xFF;
+  }
+
+  /* ---------------- Honda 110cc-160cc K-Line Flash Config ----------------
+     ปรับเทียบเฟรมและลำดับคำสั่งจาก wwww.txt / rrrr.txt
+     ต้องยืนยันกับรุ่นกล่อง ECU จริงก่อนใช้งานจริง */
+  const HONDA_FLASH_CFG = {
+    baud: 10400,
+    /* DTR/RTS: สายหลายแบบใช้จ่ายไฟ/เปิดวงจร K-line
+       ถ้า Echo ยังเป็น 0 ให้ลองสลับ: (true,false) (false,true) (true,true) */
+    dtr: true,
+    rts: false,
+    /* รอก่อนลบ: 11 วิ — ค่าที่ใช้กับกล่องจริงแล้ว (Wave/MSX) · 3–5 วิ กล่องยังตอบ f0/ff แล้วลบไม่ผ่าน */
+    eraseWaitSec: 11,
+    /* ตำแหน่งไบต์ checksum ของไฟล์ (ผลรวมทุกไบต์ต้องเป็น 0) · K73/64KB = 0x0 — แก้ให้อัตโนมัติตอนอัด */
+    cksLoc: 0x0,
+    /* ต้อง break 70 ms ก่อนปลุก (K-line handshake ที่ทดสอบกับกล่องจริง) ไม่ใช่ส่งเฟรมเปล่า */
+    useBreak: true,
+    wakeLowMs: 70,
+    wakeHighMs: 130,
+    /* FE 72 (กล่องตอบ 0E 04 72) แล้วต่อด้วย 72 71 00 (กล่องตอบ 02 0F 71 00 …) */
+    wakeFrames: [
+      [0xFE, 0x04, 0x72, 0x8C]
+    ],
+    initFrame: [0x72, 0x05, 0x71, 0x00, 0x18],
+    infoCmd: [0x72, 0x05, 0x71, 0x00, 0x18],
+
+    buildMsg: (mtype, data = []) => {
+      const m = Array.from(mtype);
+      const d = Array.from(data);
+      const msgsize = (2 + m.length + d.length) & 0xFF;
+      const body = [...m, msgsize, ...d];
+      return [...body, twosComplementByte(body)];
+    },
+
+    getInitWriteFrames: (recover = false) => {
+      if (recover) {
+        return [
+          HONDA_FLASH_CFG.buildMsg([0x7B], [0x00, 0x02, 0x76, 0x03, 0x17]),
+          HONDA_FLASH_CFG.buildMsg([0x7B], [0x00, 0x03, 0x75, 0x05, 0x13]),
+          HONDA_FLASH_CFG.buildMsg([0x72], [0x00, 0xF1]),
+          HONDA_FLASH_CFG.buildMsg([0x27], [0x00, 0x01, 0x00])
+        ];
+      }
+      return [
+        HONDA_FLASH_CFG.buildMsg([0x7D], [0x01, 0x02, 0x50, 0x47, 0x4D]),
+        HONDA_FLASH_CFG.buildMsg([0x7D], [0x01, 0x03, 0x2D, 0x46, 0x49])
+      ];
+    },
+
+    getEraseFrames: () => [
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x02]), waitMs: 60 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x03, 0x00, 0x00]), waitMs: 60 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x01, 0x00]), waitMs: 60 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x0B, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]), waitMs: 60 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x01, 0x00]), waitMs: 60 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x0E, 0x01, 0x90]), waitMs: 120 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x04, 0xFF]), waitMs: 150, checkEraseDone: true }
+    ],
+
+    buildWriteFrame: (addr, chunkUint8, nextAddr, offset = 0) => {
+      const chunk = Array.from(chunkUint8);
+      const offseti = Math.floor(offset / 16);
+      const start = offseti + Math.floor(addr / 16);
+      const end = nextAddr == null ? 0 : (offseti + Math.floor(nextAddr / 16));
+      const x = [
+        (start >> 8) & 0xFF,
+        start & 0xFF,
+        ...chunk,
+        (end >> 8) & 0xFF,
+        end & 0xFF
+      ];
+      const c1 = hondaSum8HighByte(x);
+      const c2 = twosComplementByte(x);
+      return HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x06, ...x, c1, c2]);
+    },
+
+    buildWriteData: (addr, chunkUint8, nextAddr, offset = 0) => {
+      const chunk = Array.from(chunkUint8);
+      const offseti = Math.floor(offset / 16);
+      const start = offseti + Math.floor(addr / 16);
+      const end = nextAddr == null ? 0 : (offseti + Math.floor(nextAddr / 16));
+      const x = [(start >> 8) & 0xFF, start & 0xFF, ...chunk, (end >> 8) & 0xFF, end & 0xFF];
+      return [0x01, 0x06, ...x, hondaSum8HighByte(x), twosComplementByte(x)];
+    },
+
+    buildReadFrame: (addr, len) => {
+      const clampedLen = Math.max(1, Math.min(len, 12));
+      const locBytes = [
+        (addr >> 16) & 0xFF,
+        addr & 0xFF,
+        (addr >> 8) & 0xFF
+      ];
+      return HONDA_FLASH_CFG.buildMsg([0x82, 0x82, 0x00], [...locBytes, clampedLen]);
+    },
+
+    getPostWriteSteps: () => [
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x08]), waitMs: 500 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x01, 0x00]), waitMs: 80 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x09]), waitMs: 500 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x01, 0x00]), waitMs: 80 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x0A]), waitMs: 500 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x01, 0x00]), waitMs: 80 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x0C]), waitMs: 500 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x01, 0x00]), waitMs: 80 },
+      { cmd: HONDA_FLASH_CFG.buildMsg([0x7E], [0x01, 0x0D]), waitMs: 120, isFinal: true }
+    ],
+
+    isValidAck: (respBytes, stage) => {
+      if (!Array.isArray(respBytes) || respBytes.length < 3) return false;
+      if (!checksumValid(respBytes)) return false;
+      if (stage === 'erase' || stage === 'write' || stage === 'post') {
+        return respBytes.includes(0x7E) || respBytes.includes(0x01);
+      }
+      return true;
+    }
+  };
+
+  /* จุดตรวจสอบจากคอนโซล (ใช้ debug เท่านั้น) */
+  window.__FLASH_CFG = HONDA_FLASH_CFG;
+  window.__flash = () => flash();
+
+  const stepNames = ['check', 'connect', 'erase', 'write', 'verify', 'reset'];
+  const stepText = {
+    check: 'sCheck',
+    connect: 'sConnect',
+    erase: 'sErase',
+    write: 'sWrite',
+    verify: 'sVerify',
+    reset: 'sReset'
+  };
+
+  const $id = id => document.getElementById(id);
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const hexs = a => Array.from(a).map(b => (b < 16 ? '0' : '') + b.toString(16)).join(' ').toUpperCase();
 
   /* ---------------- UI helpers ---------------- */
   function setStep(name, state, text) {
@@ -87,24 +197,41 @@
 
   function progress(pct, bytesDone) {
     const s = App.state;
-    const total = s.bin ? s.bin.length : 0;
+    const total = s.bin ? s.bin.length : (flashProgress.total || 0);
+    flashProgress.pct = Math.max(0, Math.min(100, pct || 0));
+    flashProgress.bytes = bytesDone || 0;
+    flashProgress.total = total;
     const fill = $id('flashFill');
-    if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
-    if ($id('flashPct')) $id('flashPct').textContent = Math.round(pct) + '%';
+    if (fill) fill.style.width = flashProgress.pct + '%';
+    if ($id('flashPct')) $id('flashPct').textContent = Math.round(flashProgress.pct) + '%';
     if ($id('flashBytes')) {
-      $id('flashBytes').textContent = Math.round((bytesDone || 0) / 1024) + ' / ' + Math.round(total / 1024) + ' KB';
+      $id('flashBytes').textContent = Math.round(flashProgress.bytes / 1024) + ' / ' + Math.round(total / 1024) + ' KB';
+    }
+    updateBgIndicator();
+  }
+
+  function updateBgIndicator() {
+    const el = document.getElementById('flashBgPill');
+    if (!el) return;
+    if (running) {
+      el.hidden = false;
+      el.className = 'pill amber';
+      el.innerHTML = '<i></i>อัดไฟ ' + Math.round(flashProgress.pct) + '%';
+    } else {
+      el.hidden = true;
     }
   }
 
   function log(msg, cls) {
-    const box = $id('flashLog');
-    if (!box) return;
-    box.innerHTML += (box.dataset.started ? '\n' : '');
-    box.dataset.started = '1';
     const t = new Date();
     const stamp = String(t.getHours()).padStart(2, '0') + ':' +
       String(t.getMinutes()).padStart(2, '0') + ':' +
       String(t.getSeconds()).padStart(2, '0');
+    flashLogBuffer.push({ stamp, msg, cls });
+    const box = $id('flashLog');
+    if (!box) return;
+    box.innerHTML += (box.dataset.started ? '\n' : '');
+    box.dataset.started = '1';
     const span = document.createElement('span');
     if (cls) span.className = cls;
     span.textContent = stamp + '  ' + msg;
@@ -113,8 +240,23 @@
   }
 
   function clearLog() {
+    flashLogBuffer.length = 0;
     const box = $id('flashLog');
     if (box) { box.innerHTML = ''; box.dataset.started = ''; }
+  }
+
+  function replayLog() {
+    const box = $id('flashLog');
+    if (!box || box.dataset.started) return;
+    box.dataset.started = '1';
+    flashLogBuffer.forEach(e => {
+      const span = document.createElement('span');
+      if (e.cls) span.className = e.cls;
+      span.textContent = e.stamp + '  ' + e.msg;
+      box.appendChild(span);
+      box.appendChild(document.createTextNode('\n'));
+    });
+    box.scrollTop = box.scrollHeight;
   }
 
   /* ---------------- Checksums ---------------- */
@@ -176,33 +318,42 @@
 
   function render() {
     bindOnce();
+    if (window.FlashCount) window.FlashCount.render();
     if (App.state.tab === 'flash') setTimeout(autoFlashConnect, 0);
+    /* ถ้าอัดในพื้นหลังอยู่ ให้ซิงค์ UI กับความคืบหน้าที่จำไว้ */
+    if (running) {
+      setTimeout(() => { replayLog(); progress(flashProgress.pct, flashProgress.bytes); }, 0);
+    } else {
+      replayLog();
+    }
     const s = App.state;
     const has = !!s.bin;
     const mod = App.changedBytes();
 
-    $id('flashSrc').textContent = has ? 'READY' : 'ไม่มีไฟล์';
-    $id('flashName').textContent = has ? s.binName : '—';
-    $id('flashSize').textContent = has ? App.kb(s.bin.length) + ' (' + s.bin.length.toLocaleString('en-US') + ' ไบต์)' : '—';
-    $id('flashMod').innerHTML = has ? (mod ? '<span style="color:var(--amber)">' + mod + ' ไบต์</span>' : '0 ไบต์ (เดิม)') : '—';
-    $id('flashXdf').textContent = s.xdfName || (has ? 'ไม่มี (สแกน)' : '—');
+    if ($id('flashSrc')) $id('flashSrc').textContent = has ? 'READY' : 'ไม่มีไฟล์';
+    if ($id('flashName')) $id('flashName').textContent = has ? s.binName : '—';
+    if ($id('flashSize')) $id('flashSize').textContent = has ? App.kb(s.bin.length) + ' (' + s.bin.length.toLocaleString('en-US') + ' ไบต์)' : '—';
+    if ($id('flashMod')) $id('flashMod').innerHTML = has ? (mod ? '<span style="color:var(--amber)">' + mod + ' ไบต์ (แก้ในแอป)</span>' : '0 ไบต์ — จะเขียนทั้งไฟล์ (' + App.kb(s.bin.length) + ')') : '—';
+    if ($id('flashXdf')) $id('flashXdf').textContent = s.xdfName || (has ? 'ไม่มี (สแกน)' : '—');
 
     const chk = $id('flashCheck');
-    if (!has) { chk.textContent = '—'; chk.className = 'v'; }
-    else if (s.xdf && s.xdf.binSize && s.xdf.binSize !== s.bin.length) {
-      chk.innerHTML = 'ขนาดไม่ตรง XDF (' + App.kb(s.xdf.binSize) + ')';
-      chk.className = 'v bad';
-    } else {
-      chk.textContent = 'ผ่าน · ' + App.kb(s.bin.length);
-      chk.className = 'v good';
+    if (chk) {
+      if (!has) { chk.textContent = '—'; chk.className = 'v'; }
+      else if (s.xdf && s.xdf.binSize && s.xdf.binSize !== s.bin.length) {
+        chk.innerHTML = 'ขนาดไม่ตรง XDF (' + App.kb(s.xdf.binSize) + ')';
+        chk.className = 'v bad';
+      } else {
+        chk.textContent = 'ผ่าน · ' + App.kb(s.bin.length);
+        chk.className = 'v good';
+      }
     }
 
-    $id('flashMode').textContent = running ? 'กำลังทำงาน' : (mode === 'demo' ? 'โหมดจำลอง' : 'อุปกรณ์จริง (K-Line)');
-    $id('btnFlash').disabled = running || !has;
-    $id('btnBackup').disabled = !has;
-    $id('btnExport').disabled = !has;
-    $id('btnConnect').disabled = running;
-    $id('btnSim').disabled = running;
+    if ($id('flashMode')) $id('flashMode').textContent = running ? 'กำลังทำงาน' : (mode === 'demo' ? 'โหมดจำลอง' : 'อุปกรณ์จริง (K-Line)');
+    if ($id('btnFlash')) $id('btnFlash').disabled = running || !has;
+    if ($id('btnBackup')) $id('btnBackup').disabled = !has;
+    if ($id('btnExport')) $id('btnExport').disabled = !has;
+    if ($id('btnConnect')) $id('btnConnect').disabled = running;
+    if ($id('btnSim')) $id('btnSim').disabled = running;
 
     renderChecksums();
   }
@@ -219,22 +370,41 @@
       this.rxTotal = 0;
       this.rxHead = [];
       this.open = false;
+      this.readErrors = 0;
     }
 
     async start() {
       this.open = true;
-      this.reader = this.port.readable.getReader();
-      this.readLoop();
+      /* ห้ามดึง reader ที่นี่ — readLoop เป็นคนขอ reader เอง
+         ถ้าล็อก stream ไว้ก่อน readLoop จะ getReader ไม่ได้ แล้วจะไม่มีการอ่านไบต์เลย (รับ 0 ไบต์ตลอด) */
+      this.readLoop().catch(e => log('ตัวอ่านพอร์ตหยุดทำงาน: ' + (e && e.message ? e.message : e), 'er'));
     }
 
     async readLoop() {
-      try {
-        while (this.open) {
-          const { value, done } = await this.reader.read();
-          if (done) break;
-          if (value && value.length) this.feed(value);
+      /* error แบบไม่ร้ายแรง (BreakError / FramingError / BufferOverrun) ทำให้ stream ที่อ่านอยู่ตาย
+         แต่ port.readable จะถูกสร้างใหม่ — ต้องขอ reader ใหม่ ไม่ใช่เลิกอ่าน */
+      let errs = 0;
+      this.readErrors = 0;
+      while (this.open && this.port && this.port.readable) {
+        let reader = null;
+        try {
+          reader = this.port.readable.getReader();
+          this.reader = reader;
+          while (this.open) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.length) this.feed(value);
+          }
+        } catch (e) {
+          errs++;
+          this.readErrors = errs;
+          if (errs <= 3) log('อ่านพอร์ตเจอ ' + (e && e.name ? e.name : 'error') + ' (ไม่ร้ายแรง) — เปิดตัวอ่านใหม่', 'wn');
+          await sleep(5);
+        } finally {
+          try { reader.releaseLock(); } catch (e) { }
         }
-      } catch (e) { /* closed */ }
+        if (errs > 200) break;
+      }
     }
 
     feed(chunk) {
@@ -366,15 +536,32 @@
       });
     }
 
+    /* ลองสลับ DTR/RTS ทีละแบบ แล้วส่งเฟรมทดสอบ ดูว่าแบบไหนทำให้ได้ไบต์ย้อนกลับ (Echo) */
+    async probeSignals(quiet) {
+      const combos = [[true, false], [false, true], [true, true], [false, false]];
+      for (const [dtr, rts] of combos) {
+        try { await this.port.setSignals({ dataTerminalReady: dtr, requestToSend: rts }); }
+        catch (e) { log('setSignals ใช้ไม่ได้: ' + e.message, 'wn'); return null; }
+        await sleep(150);
+        this.clearBuffer();
+        this.rxTotal = 0;
+        await this.sendBytes([0xFE, 0x04, 0x72, 0x8C], 0);
+        await sleep(200);
+        const got = this.rxTotal;
+        if (!quiet || got) log('ทดสอบ DTR=' + (dtr ? 1 : 0) + ' RTS=' + (rts ? 1 : 0) + ' → รับ ' + got + ' ไบต์', got ? 'ok' : 'wn');
+        if (got > 0) {
+          this.clearBuffer();
+          this.pendingTx = [];
+          return { dtr, rts };
+        }
+      }
+      return null;
+    }
+
     async wakeAndInit() {
       this.echoStrippedBytes = 0;
       this.echoFrames = 0;
-      try {
-        await this.port.setSignals({ break: true });
-        await sleep(HONDA_FLASH_CFG.wakeLowMs);
-        await this.port.setSignals({ break: false });
-        await sleep(HONDA_FLASH_CFG.wakeHighMs);
-      } catch (e) { }
+      if (HONDA_FLASH_CFG.useBreak) await this.wakeBreak();
 
       for (const w of HONDA_FLASH_CFG.wakeFrames) {
         await this.sendBytes(w, 0);
@@ -392,6 +579,91 @@
       return initResp;
     }
 
+    /* ---- ชั้นคำสั่งแบบ HondaECU (send_command): ตรวจชนิดคำตอบ + checksum + retry ---- */
+    parseReply(mtype) {
+      const ml = mtype.length;
+      const b = this.buf;
+      for (let i = 0; i + ml + 2 <= b.length; i++) {
+        let ok;
+        if (ml === 3) ok = b[i] === (mtype[0] | 0x10) && b[i + 1] === (mtype[1] | 0x10);
+        else if (ml === 2) ok = b[i] === mtype[0] && b[i + 1] === mtype[1];
+        else ok = b[i] === (mtype[0] & 0x0F);
+        if (!ok) continue;
+        const len = b[i + ml];
+        if (len < ml + 2 || i + len > b.length) continue;
+        const frame = b.slice(i, i + len);
+        if (!checksumValid(frame)) continue;
+        b.splice(0, i + len);
+        return { type: frame.slice(0, ml), rml: len, data: frame.slice(ml + 1, len - 1) };
+      }
+      return null;
+    }
+
+    async sendCommand(mtype, data, opts) {
+      const o = opts || {};
+      const retries = o.retries == null ? 2 : o.retries;
+      const timeout = o.timeout || 1200;
+      const msg = HONDA_FLASH_CFG.buildMsg(mtype, data || []);
+      for (let r = 0; r <= retries; r++) {
+        this.clearBuffer();
+        this.pendingTx = [];
+        await this.sendBytes(msg, 0);
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          this.stripEchoes();
+          const rep = this.parseReply(mtype);
+          if (rep) return rep;
+          await sleep(10);
+        }
+      }
+      return null;
+    }
+
+    async getWriteStatus() {
+      const r = await this.sendCommand([0x7E], [0x01, 0x01, 0x00], { retries: 1 });
+      return r && r.data.length > 1 ? r.data[1] : null;
+    }
+
+    async wakeBreak() {
+      try {
+        await this.port.setSignals({ break: true });
+        await sleep(HONDA_FLASH_CFG.wakeLowMs);
+        await this.port.setSignals({ break: false });
+        await sleep(HONDA_FLASH_CFG.wakeHighMs);
+      } catch (e) {
+        if (!this.breakWarned) { this.breakWarned = true; log('ส่งสัญญาณ break ไม่ได้: ' + e.message, 'wn'); }
+      }
+    }
+
+    /* เหมือน detect_ecu_state ของ HondaECU: OK / FLASH / SECURE / RECOVER_OLD / RECOVER_NEW / UNKNOWN */
+    async detectState() {
+      const q = { retries: 0, timeout: 500 };
+      let ping = await this.sendCommand([0xFE], [0x72], { retries: 1, timeout: 500 });
+      if (!ping) {
+        await this.wakeBreak();
+        await this.wakeBreak();
+        ping = await this.sendCommand([0xFE], [0x72], { retries: 1, timeout: 500 });
+      }
+      if (!ping) {
+        await this.wakeAndInit();               // วิธีปลุกแบบเดิม (เฟรมพิเศษ) เป็นตัวสำรอง
+        ping = await this.sendCommand([0xFE], [0x72], { retries: 1, timeout: 500 });
+      }
+      const t0 = await this.sendCommand([0x72], [0x71, 0x00], q);
+      if (t0) {
+        const d = t0.data;
+        const ecm = d.length >= 7 ? d.slice(2, 7) : null;
+        if (d.length >= 7 && d[5] === 0x00 && d[6] === 0x00) {
+          if (await this.sendCommand([0x7D], [0x01, 0x01, 0x03], q)) return { state: 'RECOVER_OLD', ecm };
+          if (await this.sendCommand([0x7B], [0x00, 0x01, 0x04], q)) return { state: 'RECOVER_NEW', ecm };
+          return { state: 'UNKNOWN', ecm };
+        }
+        return { state: 'OK', ecm };
+      }
+      if (await this.sendCommand([0x7E], [0x01, 0x01, 0x00], q)) return { state: 'FLASH', ecm: null };
+      if (await this.sendCommand([0x82, 0x82, 0x10], [0x00], q)) return { state: 'SECURE', ecm: null };
+      return { state: 'UNKNOWN', ecm: null, pinged: !!ping };
+    }
+
     async close() {
       this.open = false;
       try { if (this.reader) await this.reader.cancel(); } catch (e) { }
@@ -400,6 +672,47 @@
       this.port = null;
     }
   }
+
+  /* เปิดให้ทดสอบตัวอ่านพอร์ตด้วยพอร์ตเสมือนได้ (ไม่มีผลกับการทำงานจริง) */
+  window.__KlineLink = HondaKlineFlashLink;
+
+  /* HondaECU: do_get_flashcount → ส่ง 7D 01 01 03 แล้วอ่าน data[4] = จำนวนครั้งที่กล่องใบนี้ถูกอัด */
+  async function readBoxFlashCount(quiet, ecm) {
+    if (!link || mode !== 'real' || typeof link.sendCommand !== 'function') {
+      if (!quiet) App.toast('ต้องเชื่อมต่อสายก่อนอ่านจำนวนอัดจากกล่อง', 'bad');
+      return null;
+    }
+    /* ลองอ่านอัตโนมัติสูงสุด 3 รอบ (กล่องอาจยังไม่พร้อมตอบในรอบแรก) */
+    let lastRep = null;
+    for (let round = 1; round <= 3; round++) {
+      if (ecm == null) {
+        try {
+          const st = await link.detectState();
+          if (st && st.ecm) ecm = st.ecm;
+        } catch (e) { }
+      }
+      const rep = await link.sendCommand([0x7D], [0x01, 0x01, 0x03], { retries: 2, timeout: 900 });
+      if (rep) lastRep = rep;
+      if (rep && rep.data && rep.data.length >= 5) {
+        const n = rep.data[4];
+        if (window.FlashCount) window.FlashCount.setBox(n, ecm);
+        log('จำนวนครั้งที่กล่องนี้ถูกอัด = ' + n + ' ครั้ง (อ่านจากกล่องที่เสียบอยู่' + (ecm ? ' · ECM ' + hexs(ecm) : '') + ')', 'ok');
+        return n;
+      }
+      if (round < 3) {
+        try { await link.wakeBreak(); await sleep(250); } catch (e) { }
+      }
+    }
+    if (lastRep) {
+      log('กล่องตอบ 7D 01 01 03 แต่ข้อมูลสั้นเกิน (ได้ ' + lastRep.data.length + ' ไบต์: ' + hexs(lastRep.data) + ')' +
+        (ecm ? ' · ECM ' + hexs(ecm) : ''), 'er');
+    } else {
+      log('กล่องไม่ตอบ 7D 01 01 03 — ไม่ได้ไบต์กลับมา (ลอง 3 รอบแล้ว)' + (ecm ? ' · ECM ' + hexs(ecm) : ''), 'er');
+    }
+    if (!quiet) App.toast('อ่านจำนวนอัดจากกล่องไม่สำเร็จ — ปิดกุญแจ 3 วิ แล้วเปิดใหม่ แล้วกด “อ่านจำนวนอัด” อีกครั้ง', 'bad');
+    return null;
+  }
+  window.readBoxFlashCount = readBoxFlashCount;
 
   /* ---------------- Demo ECU Link ---------------- */
   class DemoLink {
@@ -443,6 +756,38 @@
     App.chooseTransport(kind => connectReal(kind));
   }
 
+  async function reopenAt(port, baud) {
+    if (link && link.open) {
+      link.open = false;
+      try { await link.reader.cancel(); } catch (e) { }
+      try { link.reader.releaseLock(); } catch (e) { }
+      for (let k = 0; k < 30 && port.readable && port.readable.locked; k++) await sleep(15);
+    }
+    try { await port.close(); } catch (e) { }
+    await port.open({ baudRate: baud, dataBits: 8, stopBits: 1, parity: 'none' });
+    link = new HondaKlineFlashLink(port);
+    await link.start();
+    await sleep(150);
+  }
+
+  /* ถ้า baud ที่ตั้งไว้ไม่ตอบ ลองค่าอื่นที่ใช้กับ K-Line/สาย USB ทั่วไป */
+  async function scanBauds(port, firstBaud) {
+    const list = [10400, 9600, 4800, 19200, 38400, 57600, 115200].filter(b => b !== firstBaud);
+    log('สแกน baud: ' + list.join(', ') + ' (ใช้เวลาประมาณ ' + Math.ceil(list.length * 1.5) + ' วินาที)…', 'wn');
+    for (const b of list) {
+      try {
+        await reopenAt(port, b);
+        const sig = await link.probeSignals(true);
+        log('baud ' + b + ' → ' + (sig ? 'มีไบต์ย้อนกลับ (DTR=' + (sig.dtr ? 1 : 0) + ' RTS=' + (sig.rts ? 1 : 0) + ')' : 'ไม่มี'), sig ? 'ok' : 'wn');
+        if (sig) return { baud: b, sig };
+      } catch (e) {
+        log('baud ' + b + ' เปิดไม่ได้: ' + e.message, 'wn');
+      }
+    }
+    try { await reopenAt(port, firstBaud); } catch (e) { }
+    return null;
+  }
+
   async function connectReal(kind) {
     if (raw.running) await rawStop();
     let port;
@@ -456,13 +801,20 @@
       if (App.serial.open) {
         try { await App.serial.disconnect(); } catch (e) { }
       }
-      const baud = App.serial.baud() || HONDA_FLASH_CFG.baud;
+      const baud = baudOverride || App.serial.baud() || HONDA_FLASH_CFG.baud;
       if (kind !== 'ble') {
         App.serial.lastPort = port;
         await port.open({ baudRate: baud, dataBits: 8, stopBits: 1, parity: 'none' });
+        try {
+          await port.setSignals({
+            dataTerminalReady: HONDA_FLASH_CFG.dtr,
+            requestToSend: HONDA_FLASH_CFG.rts
+          });
+        } catch (e) { /* log เมื่อ link พร้อมแล้ว */ }
       }
     } catch (e) {
       const msg = App.serial.friendly(e);
+      App.setStatusPill(false);
       if (msg && kind !== 'auto') App.toast('เปิดพอร์ตไม่ได้: ' + msg, 'bad');
       return;
     }
@@ -474,15 +826,75 @@
     link = new HondaKlineFlashLink(port);
     await link.start();
     mode = 'real';
-    $id('flashMode').textContent = 'อุปกรณ์จริง (K-Line)';
-    $id('btnConnect').textContent = 'เปลี่ยนสาย';
+    /* ป้ายเขียวขึ้นเฉพาะเมื่อกล่องตอบกลับจริง — ไม่ใช่แค่เปิดพอร์ตได้ */
+    if ($id('flashMode')) $id('flashMode').textContent = 'อุปกรณ์จริง (K-Line)';
+    if ($id('btnConnect')) $id('btnConnect').textContent = 'เปลี่ยนสาย';
     setStep('connect', 'run', 'กำลังปลุกกล่อง K-Line…');
-    log('เปิดพอร์ตที่ ' + (App.serial.baud() || HONDA_FLASH_CFG.baud) + ' baud · เริ่มปลุกกล่องและตัด Echo');
+    let pinfo = '';
+    try {
+      const gi = port.getInfo ? port.getInfo() : {};
+      if (gi.usbVendorId != null) {
+        pinfo = ' · USB VID:' + gi.usbVendorId.toString(16).toUpperCase() + ' PID:' + (gi.usbProductId || 0).toString(16).toUpperCase();
+        const vid = gi.usbVendorId, pid = gi.usbProductId || 0;
+        const chip = vid === 0x0403 ? (pid === 0x6001 ? 'FTDI FT232R' : 'FTDI')
+          : vid === 0x1a86 ? (pid === 0x7523 ? 'CH340' : 'CH340/CH341')
+          : vid === 0x10c4 ? 'CP210x'
+          : vid === 0x0483 ? 'STM32 CDC'
+          : '';
+        if (chip) pinfo += ' · ชิป ' + chip;
+      }
+    } catch (e) { }
+    log('เปิดพอร์ตที่ ' + (baudOverride || App.serial.baud() || HONDA_FLASH_CFG.baud) + ' baud' + pinfo + ' · kind=' + kind);
+
+    /* ปลุกกล่องตามลำดับที่ใช้ได้จริง: break 70 ms → FE 72 → 72 71 00 */
+    try {
+      const wake = await link.wakeAndInit();
+      log('ปลุกกล่อง: break ' + HONDA_FLASH_CFG.wakeLowMs + ' ms → FE 72 → 72 71 00 · ตอบกลับ ' +
+        (wake && wake.length ? hexs(wake) : 'ไม่มีไบต์'), wake && wake.length ? 'ok' : 'wn');
+    } catch (e) { log('ปลุกกล่องผิดพลาด: ' + e.message, 'wn'); }
 
     await sleep(400);
+    try {
+      const sig = await link.probeSignals();
+      if (sig) log('พบการตั้งสัญญาณที่มีไบต์ย้อนกลับ: DTR=' + (sig.dtr ? 1 : 0) + ' RTS=' + (sig.rts ? 1 : 0), 'ok');
+      else {
+        log('ทุกแบบของ DTR/RTS ที่ ' + (baudOverride || App.serial.baud() || HONDA_FLASH_CFG.baud) + ' baud ไม่มีไบต์ย้อนกลับ', 'er');
+        if (kind !== 'ble') {
+          const found = await scanBauds(port, baudOverride || App.serial.baud() || HONDA_FLASH_CFG.baud);
+          if (found) {
+            baudOverride = found.baud;
+            log('พบว่าสายตอบที่ ' + found.baud + ' baud — จะใช้ค่านี้ต่อ', 'ok');
+          } else {
+            let others = '';
+            try {
+              const ps = await navigator.serial.getPorts();
+              others = ps.map(q => { const i = q.getInfo(); return i.usbVendorId != null ? (i.usbVendorId.toString(16) + ':' + (i.usbProductId || 0).toString(16)) : 'ไม่ใช่ USB'; }).join(', ');
+            } catch (e) { }
+            log('ไม่พบ baud ที่ตอบเลย · พอร์ตที่เบราว์เซอร์จำไว้: ' + (others || '—') + ' — ตรวจว่าเลือกพอร์ตเดียวกับโปรแกรมอื่น', 'er');
+            log('รับ 0 ไบต์ทุกค่า = ขา RX ไม่มีสัญญาณเข้าเลย แม้แต่เสียงสะท้อนของไบต์ที่โปรแกรมส่งเอง → ปัญหาอยู่ที่สาย/พอร์ต/ไฟเลี้ยง ไม่ใช่ baud', 'er');
+            log('ทดสอบสาย: ถอดสายอกจากรถ แล้วต่อ jumper ระหว่างขา TX กับ RX ของหัว USB (FTDI: TXD ขา 1 ↔ RXD ขา 5) — ถ้ายังได้ 0 ไบต์ แปลว่าพอร์ต/ไดรเวอร์นี้ไม่ใช่สาย K-line หรือมีโปรแกรมอื่นยึด COM ไว้', 'wn');
+            log('ถ้าตอนต่อ jumper ได้ไบต์ แต่ต่อรถแล้วเงียบ → ตรวจไฟ 12V + กราวด์ที่หัวสาย และสวิตช์กุญแจต้อง ON', 'wn');
+            log('ถ้าโปรแกรมอื่น (เช่นโปรแกรมจูนไทย) อัดกล่องได้ด้วยสายเส้นเดียวกัน ให้ดูว่าโปรแกรมนั้นใช้ COM ไหน — มักเป็นชิป CH340 (1a86:7523) ไม่ใช่ FTDI 0403:6001', 'wn');
+          }
+        }
+      }
+    } catch (e) { log('ทดสอบสัญญาณผิดพลาด: ' + e.message, 'wn'); }
+    log('flash.js build ' + BUILD + ' · รับรวมหลังทดสอบสัญญาณ ' + link.rxTotal + ' ไบต์');
     let initResp = [];
     try {
-      initResp = await link.wakeAndInit();
+      const pr = await link.sendCommand([0xFE], [0x72], { retries: 1, timeout: 700 });
+      if (pr) {
+        initResp = pr.type.concat([pr.rml], pr.data);
+        log('ping ตรง ๆ (ไม่ส่ง break): กล่องตอบ ' + hexs(initResp), 'ok');
+      } else {
+        log('ping ตรง ๆ ไม่มีคำตอบ (รับรวม ' + link.rxTotal + ' ไบต์, error การอ่าน ' + link.readErrors + ' ครั้ง) — ลองปลุกด้วย break', 'wn');
+        await link.wakeBreak();
+        const before = link.rxTotal;
+        const pr2 = await link.sendCommand([0xFE], [0x72], { retries: 1, timeout: 700 });
+        log('หลัง break: รับเพิ่ม ' + (link.rxTotal - before) + ' ไบต์ · error การอ่าน ' + link.readErrors + ' ครั้ง', pr2 ? 'ok' : 'wn');
+        if (pr2) initResp = pr2.type.concat([pr2.rml], pr2.data);
+        else initResp = await link.wakeAndInit();
+      }
     } catch (e) {
       log('การปลุกมีแจ้งเตือน: ' + e.message, 'wn');
     }
@@ -492,10 +904,40 @@
       log('กล่องตอบกลับหลังตัด Echo (' + initResp.length + ' ไบต์): ' + hexOut, 'ok');
       setStep('connect', 'done', 'ตอบกลับแล้ว (' + initResp.length + ' B)');
       App.toast('เชื่อมต่อกล่อง K-Line แล้ว', 'good');
+      await sleep(200);
+      try {
+        const st = await link.detectState();
+        log('ตรวจสถานะกล่อง: ' + st.state + (st.ecm ? ' · ECM ' + hexs(st.ecm) : ''), st.state === 'OFF' ? 'er' : 'ok');
+        if (st.state !== 'OFF' && st.state !== 'UNKNOWN') {
+          App.setStatusPill(true);
+          readBoxFlashCount(false, st.ecm).catch(() => { });
+        } else {
+          App.setStatusPill(false);
+          if (st.state === 'OFF') App.toast('กล่องยังไม่พร้อม (สถานะ OFF) — ตรวจไฟ/โหมดกล่อง', 'bad');
+        }
+      } catch (e) {
+        log('ตรวจสถานะผิดพลาด: ' + e.message, 'wn');
+        App.setStatusPill(false);
+        readBoxFlashCount(false).catch(() => { });
+      }
     } else if (link.echoFrames > 0) {
       log('ตัดไบต์สะท้อนกลับ (Echo) ออกแล้ว ' + link.echoFrames + ' ชุด (' + link.echoStrippedBytes + ' ไบต์) แต่ยังไม่พบเฟรมคำตอบจาก ECU', 'wn');
-      setStep('connect', 'run', 'ตัด Echo แล้ว · รอคำสั่งแฟลช');
-      App.toast('ตัด Echo แล้ว — ตรวจไฟเลี้ยง/โหมดกล่อง', 'bad');
+      setStep('connect', 'run', 'ตัด Echo แล้ว · ลองอ่านสถานะกล่อง…');
+      App.toast('ตัด Echo แล้ว — ลองอ่านสถานะกล่อง…', 'bad');
+      /* แม้ ping ไม่ผ่าน กรองกล่องอาจยังตอบคำสั่งอื่น (เช่น 72 71 00) — ลอง detectState + อ่านจำนวนอัด */
+      try {
+        const st = await link.detectState();
+        log('ตรวจสถานะกล่อง: ' + st.state + (st.ecm ? ' · ECM ' + hexs(st.ecm) : ''), st.state === 'OFF' ? 'er' : 'ok');
+        if (st.state !== 'OFF' && st.state !== 'UNKNOWN') {
+          App.setStatusPill(true);
+          readBoxFlashCount(false, st.ecm).catch(() => { });
+        } else {
+          App.setStatusPill(false);
+        }
+      } catch (e) {
+        log('ตรวจสถานะผิดพลาด: ' + e.message, 'wn');
+        App.setStatusPill(false);
+      }
     } else if (link.rxTotal > 0) {
       log('รับข้อมูลรวม ' + link.rxTotal + ' ไบต์ แต่ยังไม่เข้าเงื่อนไขคำตอบ: ' + hexs(link.rxHead), 'wn');
       setStep('connect', 'run', 'รับ ' + link.rxTotal + ' ไบต์');
@@ -513,8 +955,9 @@
     }
     link = new DemoLink();
     mode = 'demo';
-    $id('flashMode').textContent = 'โหมดจำลอง';
-    $id('btnConnect').textContent = 'เชื่อมต่อสาย';
+    App.setStatusPill(false);
+    if ($id('flashMode')) $id('flashMode').textContent = 'โหมดจำลอง';
+    if ($id('btnConnect')) $id('btnConnect').textContent = 'เชื่อมต่อสาย';
     setStep('connect', 'done', 'จำลอง ECU 64 KB');
     log('เปิดโหมดจำลอง ECU 110cc–160cc (64 KB)', 'dm');
     App.toast('เปิดโหมดจำลองแล้ว');
@@ -529,12 +972,19 @@
     if (!link) useDemo();
 
     running = true;
+    flashProgress.pct = 0; flashProgress.bytes = 0; flashProgress.total = (s.bin ? s.bin.length : 0);
     resetSteps();
-    clearLog();
+    if (mode !== 'real') clearLog();
+    else log('--- เริ่มอัดไฟ · build ' + BUILD + ' ---');
+    updateBgIndicator();
     render();
 
-    const img = s.bin;
+    /* เขียนจากสำเนา — เผื่อต้องแก้ไบต์ checksum ให้ผลรวมทั้งไฟล์เป็น 0 ก่อนส่ง (ไม่แตะไฟล์ผู้ใช้) */
+    const img = s.bin.slice();
     const total = img.length;
+    let ecuState = 'OK';
+    let erased = false;
+    let finalized = false;
 
     try {
       setStep('check', 'run', 'ตรวจไฟล์และขนาด…');
@@ -544,7 +994,27 @@
         throw new Error('ขนาดไฟล์ไม่ตรงกับ XDF (' + App.kb(s.xdf.binSize) + ')');
       }
       const mod = App.changedBytes();
-      if (!mod) log('ไม่มีไบต์ที่ถูกแก้ไข — จะเขียนไฟล์ต้นฉบับทับ', 'wn');
+      if (mod) log('ต่างจากต้นฉบับ ' + mod + ' ไบต์ — จะเขียนทั้งไฟล์ลงกล่อง', 'wn');
+      else if (s.undo && s.undo.length) log('แก้แล้วกลับมาเหมือนต้นฉบับทุกไบต์ — จะเขียนทับ', 'wn');
+      else log('เหมือนต้นฉบับทุกไบต์ — จะเขียนทับ', 'wn');
+      /* checksum ไฟล์: ผลรวมทุกไบต์ต้องเป็น 0 (สูตร Honda) — ถ้าไม่ตรงให้แก้ไบต์ที่ 0x0 ในสำเนา
+         (กล่องที่เขียนด้วยไฟล์ checksum ผิดจะขึ้นไฟ engine/ไม่สตาร์ต) */
+      const ckLocCfg = Number(HONDA_FLASH_CFG.cksLoc);
+      const ckLoc = (Number.isFinite(ckLocCfg) && ckLocCfg >= 0 && ckLocCfg < img.length) ? ckLocCfg : 0;
+      let ckSum = 0;
+      for (let ci = 0; ci < img.length; ci++) ckSum = (ckSum + img[ci]) & 0xFF;
+      if (ckSum !== 0) {
+        let acc = 0;
+        for (let fi = 0; fi < img.length; fi++) if (fi !== ckLoc) acc = (acc + img[fi]) & 0xFF;
+        const wantCk = (0x100 - acc) & 0xFF;
+        img[ckLoc] = wantCk;
+        log('checksum ไฟล์ไม่ผ่าน — แก้ไบต์ที่ 0x' + ckLoc.toString(16).toUpperCase() + ' เป็น 0x' +
+          ('0' + wantCk.toString(16).toUpperCase()).slice(-2) +
+          ' ในสำเนาที่จะส่งอัตโนมัติ (ไฟล์ต้นฉบับไม่ถูกแตะ)', 'wn');
+      } else {
+        log('checksum ไฟล์ผ่าน (ผลรวมเป็น 0)' +
+          (ckLoc ? ' · ไบต์ตรวจที่ 0x' + ckLoc.toString(16).toUpperCase() : ''), 'ok');
+      }
       progress(4, 0);
       setStep('check', 'done', 'ผ่าน · ' + App.kb(total) + (mod ? ' · แก้ ' + mod + ' ไบต์' : ''));
 
@@ -557,9 +1027,21 @@
         if (!link || !link.open) {
           throw new Error('สายอุปกรณ์จริงไม่ได้เชื่อมต่อ — กด "เชื่อมต่อสาย" ก่อน');
         }
-        const resp = await link.wakeAndInit();
-        log('ปลุกกล่อง K-Line แล้ว (ตัด Echo สะสม ' + link.echoFrames + ' ชุด) · ตอบกลับ ' + resp.length + ' ไบต์', 'ok');
-        setStep('connect', 'done', 'พร้อมสื่อสาร K-Line');
+        const st = await link.detectState();
+        log('สถานะกล่อง: ' + st.state + (st.ecm ? ' · ECM ID ' + hexs(st.ecm) : '') +
+          ' (Echo ตัดแล้ว ' + link.echoFrames + ' ชุด, รับรวม ' + link.rxTotal + ' ไบต์)',
+          (st.state === 'UNKNOWN') ? 'er' : 'ok');
+        if (st.state === 'UNKNOWN') {
+          if (link.rxHead.length) log('ไบต์ที่รับได้ (ต้นข้อมูล): ' + hexs(link.rxHead), 'wn');
+          setStep('connect', 'fail', 'กล่องไม่ตอบ');
+          throw new Error('กล่องไม่ตอบคำสั่งใดเลย — หยุดก่อนส่งคำสั่งลบ');
+        }
+        if (st.state === 'SECURE') {
+          setStep('connect', 'fail', 'กล่องล็อกรหัส');
+          throw new Error('กล่องอยู่สถานะ SECURE (ต้องส่งรหัสผ่านก่อน) — โปรแกรมนี้ยังไม่รองรับ');
+        }
+        ecuState = st.state;
+        setStep('connect', 'done', 'สถานะ ' + st.state);
       }
       progress(10, 0);
 
@@ -603,94 +1085,237 @@
         setStep('reset', 'done', 'เสร็จสมบูรณ์');
         log('จำลองการอัดไฟเสร็จสมบูรณ์', 'ok');
       } else {
-        if (
-          typeof HONDA_FLASH_CFG.buildEraseFrame !== 'function' ||
-          typeof HONDA_FLASH_CFG.buildWriteFrame !== 'function' ||
-          typeof HONDA_FLASH_CFG.buildReadFrame !== 'function' ||
-          typeof HONDA_FLASH_CFG.buildResetFrame !== 'function'
-        ) {
-          throw new Error(
-            'ยังไม่ได้กำหนดเฟรมคำสั่งแฟลชเฉพาะรุ่นกล่องใน HONDA_FLASH_CFG — ' +
-            'จึงหยุดเพื่อป้องกันการส่งคำสั่งผิดไปยังกล่อง ECU'
-          );
+        /* 3. Init Write + Erase (ตามลำดับของ HondaECU / TunerPro-HondaECU) */
+        if (total % 128 !== 0) throw new Error('ขนาดไฟล์ต้องหารด้วย 128 ลงตัว (ตอนนี้ ' + total + ' ไบต์)');
+        setStep('erase', 'run', 'เข้าโหมดเขียน…');
+
+        if (ecuState === 'OK') {
+          for (const f of HONDA_FLASH_CFG.getInitWriteFrames(false)) {
+            if (!running) throw new Error('ยกเลิกการทำงาน');
+            const mt = [f[0]];
+            const dt = f.slice(2, f.length - 1);
+            const r = await link.sendCommand(mt, dt, { retries: 1 });
+            log('init write ' + hexs(f) + ' → ' + (r ? 'ตอบ ' + hexs(r.data) : 'ไม่ตอบ'), r ? 'ok' : 'wn');
+          }
+          await sleep(100);
+        } else if (ecuState === 'RECOVER_OLD' || ecuState === 'RECOVER_NEW') {
+          log('กล่องอยู่โหมดกู้คืน (' + ecuState + ') — ใช้ลำดับ init แบบ recover', 'wn');
+          await link.sendCommand([0x7B], [0x00, 0x02, 0x76, 0x03, 0x17], { retries: 1 });
+          await link.sendCommand([0x7B], [0x00, 0x03, 0x75, 0x05, 0x13], { retries: 1 });
+          await link.sendCommand([0x72], [0x00, 0xF1], { retries: 1 });
+          await sleep(1000);
+          await link.sendCommand([0x27], [0x00, 0x01, 0x00], { retries: 1 });
+          await sleep(100);
+        } else {
+          log('กล่องอยู่โหมดแฟลชอยู่แล้ว — ข้ามขั้น init write');
         }
 
-        setStep('erase', 'run', 'ส่งคำสั่งลบหน่วยความจำ…');
-        link.clearBuffer();
-        await link.sendBytes(HONDA_FLASH_CFG.buildEraseFrame(total), 0);
-        const erResp = await link.waitResponse(
-          buf => HONDA_FLASH_CFG.isValidAck ? HONDA_FLASH_CFG.isValidAck(buf, 'erase') : (buf.length > 0),
-          5000
-        );
-        log('ลบหน่วยความจำแล้ว · ตอบรับ: ' + hexs(erResp), 'ok');
+        /* ต้องได้สถานะเขียน 0x00 ก่อนลบเท่านั้น — f0/ff = ยังไม่พร้อมแล้วกล่องจะปฏิเสธการลบ
+           (สำคัญ: ส่งคำสั่งลบตอนยังไม่พร้อม = ล้มเหลวกลางทาง) */
+        let ws0 = await link.getWriteStatus();
+        let waited = 0;
+        while (ws0 !== 0x00 && waited < 30) {
+          if (!running) throw new Error('ยกเลิกการทำงาน');
+          setStep('erase', 'run', 'รอกล่องพร้อมลบ … (สถานะเขียน ' +
+            (ws0 == null ? 'ไม่ตอบ' : '0x' + ws0.toString(16).toUpperCase()) + ')');
+          await sleep(500);
+          waited++;
+          if (waited === 6) {
+            /* 3 วิแล้วยังไม่พร้อม → ส่ง init write ซ้ำ 1 รอบ (กล่องชอบหลุดโหมดเขียนหลังล้มเหลวรอบก่อน) */
+            log('สถานะยังไม่เป็น 0x00 — ส่ง init write ซ้ำ', 'wn');
+            for (const f of HONDA_FLASH_CFG.getInitWriteFrames(false)) {
+              const mt = [f[0]];
+              const dt = f.slice(2, f.length - 1);
+              await link.sendCommand(mt, dt, { retries: 1 });
+            }
+          }
+          ws0 = await link.getWriteStatus();
+        }
+        if (ws0 !== 0x00) {
+          const msg = 'กล่องยังไม่พร้อมลบ (สถานะเขียน ' + (ws0 == null ? 'ไม่ตอบ' : '0x' + ws0.toString(16).toUpperCase()) + ')';
+          log(msg + ' — กล่องอยู่โหมดกู้คืน (' + ecuState + ') และไม่เปลี่ยนเป็น 0x00', 'er');
+          if (ecuState === 'RECOVER_OLD' || ecuState === 'RECOVER_NEW') {
+            log('คำแนะนำ: ปิดกุญแจ 10 วินาที → เปิดใหม่ (ให้กล่องบูตกลับเป็นสถานะปกติ OK) แล้วกด "เชื่อมต่อสาย" อีกครั้ง — โหมดกู้คืนมักเกิดหลังอัดล้มเหลว/ขัดจังหวะ', 'wn');
+          }
+          throw new Error(msg + ' — ปิดกุญแจ รอ 10 วิ เปิดใหม่แล้วลองอีกครั้ง');
+        }
+        log('กล่องพร้อมลบ · สถานะเขียน 0x00 (รอรวม ' + (waited * 0.5).toFixed(1) + ' วิ)', 'ok');
+
+        const waitSec = HONDA_FLASH_CFG.eraseWaitSec;
+        for (let w = waitSec; w > 0; w--) {
+          if (!running) throw new Error('ยกเลิกการทำงาน');
+          setStep('erase', 'run', 'รอก่อนลบ ' + w + ' วินาที…');
+          await sleep(1000);
+        }
+
+        setStep('erase', 'run', 'ลบหน่วยความจำ…');
+        const E = (d, o) => link.sendCommand([0x7E], d, o || { retries: 1 });
+        erased = true;                       // จากจุดนี้ถ้าล้มเหลว กล่องอาจบูตไม่ขึ้น
+        await E([0x01, 0x02]);
+        await E([0x01, 0x03, 0x00, 0x00]);
+        await link.getWriteStatus();
+        await E([0x01, 0x0B, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
+        await link.getWriteStatus();
+        await E([0x01, 0x0E, 0x01, 0x90]);
+        await sleep(40);
+        const er = await E([0x01, 0x04, 0xFF], { retries: 1, timeout: 3000 });
+        if (!(er && er.data.length > 1 && er.data[1] === 0x00)) {
+          throw new Error('กล่องไม่ยอมรับคำสั่งลบ (7E 01 04 FF)');
+        }
+        await sleep(2000);
+        let eraseDone = false;
+        for (let n = 0; n < 600; n++) {
+          if (!running) throw new Error('ยกเลิกการทำงาน');
+          progress(10 + Math.min(n / 35, 1) * 5, 0);
+          await sleep(100);
+          const pr = await E([0x01, 0x05], { retries: 0, timeout: 1500 });
+          if (!pr || pr.data.length < 2) throw new Error('กล่องหยุดตอบระหว่างรอลบเสร็จ');
+          if (pr.data[1] === 0x00) { eraseDone = true; break; }
+          if (pr.data[1] === 0xFA) throw new Error('ลบบล็อกไม่สำเร็จ (กล่องตอบ 0xFA)');
+        }
+        if (!eraseDone) throw new Error('รอลบเสร็จเกินเวลา');
+        await link.getWriteStatus();
         setStep('erase', 'done', 'ลบแล้ว');
+        log('ลบหน่วยความจำเสร็จ', 'ok');
         progress(15, 0);
 
-        const blocks = Math.ceil(total / BLOCK);
-        setStep('write', 'run', 'เขียน 0 / ' + blocks + ' บล็อก');
-        for (let i = 0; i < blocks; i++) {
+        /* 4. Write (128B -> fallback 64B) พร้อมตรวจที่อยู่ที่กล่องตอบกลับ */
+        let writeSize = 128;
+        let blocks = total / writeSize;
+        let i = 0;
+        /* ที่อยู่ในโปรโตคอลเป็นหน่วย 16 ไบต์ และต้องรวมฐานของ flash ด้วย — กล่อง Wave/MSX ใช้ฐาน 0x8000
+           (ถ้าส่ง 0x0000 กล่องจะตอบ 06 03 08 00 = ที่อยู่ไม่ตรง + ที่อยู่ที่ต้องการ) */
+        let baseBytes = 0x8000;
+        let rebaseDone = false;
+        setStep('write', 'run', 'เขียน 0 / ' + blocks + ' บล็อก (' + writeSize + ' B)');
+
+        while (i < blocks) {
           if (!running) throw new Error('ยกเลิกการทำงาน');
-          const addr = i * BLOCK;
-          const chunk = img.slice(addr, Math.min(total, addr + BLOCK));
-          link.clearBuffer();
-          await link.sendBytes(HONDA_FLASH_CFG.buildWriteFrame(addr, chunk), 0);
-          await link.waitResponse(
-            buf => HONDA_FLASH_CFG.isValidAck ? HONDA_FLASH_CFG.isValidAck(buf, 'write') : (buf.length > 0),
-            4000
-          );
-          const pct = 15 + ((i + 1) / blocks) * 65;
-          progress(pct, Math.min(total, addr + BLOCK));
-          if (i % 16 === 0 || i === blocks - 1) {
-            setStep('write', 'run', 'เขียน ' + (i + 1) + ' / ' + blocks + ' บล็อก');
+          const addr = i * writeSize;
+          const nextAddr = (i + 1 === blocks) ? null : (i + 1) * writeSize;
+          const chunk = img.slice(addr, addr + writeSize);
+          const wdata = HONDA_FLASH_CFG.buildWriteData(addr, chunk, nextAddr, baseBytes);
+          const wr = await link.sendCommand([0x7E], wdata, { retries: 3, timeout: 1500 });
+
+          if (!wr) {
+            if (i === 0 && writeSize === 128) {
+              writeSize = 64;
+              blocks = total / writeSize;
+              log('บล็อกแรก 128B ไม่ตอบรับ — ลดขนาดบล็อกเป็น 64B และเริ่มใหม่', 'wn');
+              continue;
+            }
+            throw new Error('เขียนบล็อกที่ ' + (i + 1) + ' (' + writeSize + 'B) ไม่สำเร็จ (ไม่ตอบหลังลองซ้ำ)');
+          }
+          if (wr.rml === 7 && wr.data.length >= 4) {
+            const returned = (wr.data[2] << 8) | wr.data[3];
+            const baseI = Math.floor(baseBytes / 16);
+            const expect = (nextAddr == null ? 0 : baseI + Math.floor(nextAddr / 16));
+            if (nextAddr != null && returned !== expect) {
+              const status = wr.data.length >= 2 ? wr.data[1] : -1;
+              const wantBase = returned - Math.floor(nextAddr / 16);
+              /* กล่องบอกที่อยู่ที่ต้องการ → ปรับฐานตามกล่องแล้วส่งบล็อกเดิมซ้ำ 1 ครั้ง */
+              if (!rebaseDone && status !== 0x00 && wantBase >= 0) {
+                rebaseDone = true;
+                baseBytes = wantBase * 16;
+                log('กล่องบอกที่อยู่ไม่ตรง (status 0x' + status.toString(16).toUpperCase() +
+                  ') → ปรับฐานเป็น 0x' + baseBytes.toString(16).toUpperCase() + ' แล้วส่งบล็อกเดิมซ้ำ', 'wn');
+                continue;
+              }
+              throw new Error('กล่องตอบที่อยู่ไม่ตรงที่บล็อก ' + (i + 1) + ' (ได้ 0x' + returned.toString(16) + ' ต้องเป็น 0x' + expect.toString(16) + ')');
+            }
+          }
+
+          i += 1;
+          if (writeSize === 64 && i % 2 === 0) {
+            await link.sendCommand([0x7E], [0x01, 0x07], { retries: 1 });
+            await sleep(200);
+          }
+
+          progress(15 + (i / blocks) * 65, i * writeSize);
+          if (i % 16 === 0 || i === blocks) {
+            setStep('write', 'run', 'เขียน ' + i + ' / ' + blocks + ' บล็อก (' + writeSize + ' B)');
           }
         }
-        setStep('write', 'done', 'เขียนครบ ' + blocks + ' บล็อก');
-        log('เขียนข้อมูลครบ ' + blocks + ' บล็อก', 'ok');
+        setStep('write', 'done', 'เขียนครบ ' + blocks + ' บล็อก (' + writeSize + ' B)');
+        log('เขียนข้อมูลครบ ' + blocks + ' บล็อก (ขนาดบล็อก ' + writeSize + ' ไบต์)', 'ok');
 
-        setStep('verify', 'run', 'อ่านกลับเพื่อตรวจไบต์…');
-        let bad = 0;
-        for (let i = 0; i < blocks; i++) {
-          const addr = i * BLOCK;
-          const len = Math.min(BLOCK, total - addr);
-          link.clearBuffer();
-          await link.sendBytes(HONDA_FLASH_CFG.buildReadFrame(addr, len), 0);
-          const readBack = await link.waitResponse(
-            buf => buf.length >= len ? { matched: true, consume: len, data: buf.slice(0, len) } : null,
-            3000
-          );
-          for (let k = 0; k < len; k++) {
-            if (readBack[k] !== img[addr + k]) bad++;
-          }
-          progress(80 + ((i + 1) / blocks) * 15, total);
+        /* 5. Post-Write (ต้องทำเสมอหลังเขียนสำเร็จ ก่อนจะอ่านตรวจ) */
+        setStep('reset', 'run', 'ปิดจ๊อบหลังเขียน (Post-Write)…');
+        const P = (d) => link.sendCommand([0x7E], d, { retries: 1, timeout: 3000 });
+        for (const code of [0x08, 0x09, 0x0A, 0x0C]) {
+          if (!running) throw new Error('ยกเลิกการทำงาน');
+          await P([0x01, code]);
+          await sleep(500);
+          const ps = await link.getWriteStatus();
+          log('post-write 0x' + code.toString(16).toUpperCase() + ' → สถานะ ' + (ps == null ? 'ไม่ตอบ' : '0x' + ps.toString(16).toUpperCase()));
+          if (code === 0x0C && ps !== 0x0F) throw new Error('Post-Write ไม่ผ่าน (สถานะ ' + (ps == null ? 'ไม่ตอบ' : '0x' + ps.toString(16)) + ') — อย่าปิดกุญแจ ลองอัดซ้ำ');
         }
-        if (bad) throw new Error('ตรวจไบต์ไม่ตรง ' + bad + ' ตำแหน่ง');
-        setStep('verify', 'done', 'ไบต์ตรงกันทั้งหมด');
-        log('ตรวจสอบไบต์ผ่าน (0 ผิดพลาด)', 'ok');
-
-        setStep('reset', 'run', 'ส่งคำสั่งรีเซ็ตกล่อง…');
-        link.clearBuffer();
-        await link.sendBytes(HONDA_FLASH_CFG.buildResetFrame(), 0);
-        progress(100, total);
-        setStep('reset', 'done', 'รีเซ็ตแล้ว');
-        log('อัดไฟสำเร็จ — ปิดสวิตช์กุญแจ 3 วินาทีแล้วทดสอบสตาร์ท', 'ok');
+        const fin = await P([0x01, 0x0D]);
+        if (!(fin && fin.data.length > 1 && fin.data[1] === 0x0F)) {
+          throw new Error('คำสั่งปิดจ๊อบ (7E 01 0D) ไม่สำเร็จ — อย่าปิดกุญแจ ลองอัดซ้ำ');
+        }
+        finalized = true;
+        progress(85, total);
+        setStep('reset', 'done', 'ปิดจ๊อบแล้ว');
+        log('Post-Write สำเร็จ', 'ok');
         if (window.FlashCount) window.FlashCount.bump(s.binName);
+        /* อ่านจำนวนอัดของกล่องใหม่ (ค่าปัจจุบัน) หลังอัดสำเร็จ — กล่องจะเพิ่มตัวนับเอง */
+        readBoxFlashCount(true, (typeof st !== 'undefined' && st && st.ecm) ? st.ecm : null).catch(() => { });
+
+        /* 6. อ่านกลับตรวจไบต์ (ทำหลัง Post-Write; ถ้ากล่องยังไม่อ่านได้จะข้ามพร้อมเตือน) */
+        setStep('verify', 'run', 'อ่านกลับเพื่อตรวจไบต์…');
+        await sleep(1000);
+        const st2 = await link.detectState();
+        log('สถานะกล่องหลังเขียน: ' + st2.state);
+        /* อ่านกลับต้องใช้ฐานเดียวกับตอนเขียน (0x8000) ไม่ใช่ 0x0 */
+        const readBase = 0x8000;
+        let bad = 0, offsetRead = 0, skipped = false;
+        while (offsetRead < total) {
+          if (!running) throw new Error('ยกเลิกการทำงาน');
+          const len = Math.min(12, total - offsetRead);
+          const ra = readBase + offsetRead;
+          const loc = [(ra >> 16) & 0xFF, ra & 0xFF, (ra >> 8) & 0xFF, len];
+          const rr = await link.sendCommand([0x82, 0x82, 0x00], loc, { retries: 2, timeout: 1000 });
+          if (!rr || rr.rml !== len + 5) {
+            if (offsetRead === 0) { skipped = true; break; }
+            throw new Error('อ่านกลับไม่สำเร็จที่ตำแหน่ง 0x' + offsetRead.toString(16));
+          }
+          for (let k = 0; k < len; k++) if (rr.data[k] !== img[offsetRead + k]) bad++;
+          offsetRead += len;
+          progress(85 + (offsetRead / total) * 15, offsetRead);
+        }
+        if (skipped) {
+          setStep('verify', 'done', 'ข้าม (กล่องยังอ่านกลับไม่ได้)');
+          log('อ่านกลับไม่ได้ในสถานะนี้ — ข้ามการตรวจ ให้ปิด-เปิดกุญแจแล้วอ่านตรวจเองอีกครั้ง', 'wn');
+        } else {
+          if (bad) throw new Error('อ่านกลับแล้วไม่ตรง ' + bad + ' ไบต์');
+          setStep('verify', 'done', 'ไบต์ตรงกันทั้งหมด');
+          log('ตรวจสอบไบต์ผ่าน (0 ผิดพลาด)', 'ok');
+        }
+        progress(100, total);
+        log('อัดไฟเสร็จแล้ว — ปิดสวิตช์กุญแจ 3 วินาทีแล้วทดสอบสตาร์ท', 'ok');
       }
 
       App.toast('อัดไฟสำเร็จ', 'good');
     } catch (e) {
       running = false;
+      updateBgIndicator();
       const cur = stepNames.find(n => {
         const el = document.querySelector('.step[data-step="' + n + '"]');
         return el && el.classList.contains('run');
       });
       if (cur) setStep(cur, 'fail', 'ล้มเหลว: ' + (e.message || 'ไม่ทราบสาเหตุ'));
       log('ผิดพลาด: ' + (e.message || e), 'er');
+      if (mode === 'real' && erased && !finalized) {
+        log('⚠ กล่องถูกลบแล้วแต่ยังเขียน/ปิดจ๊อบไม่เสร็จ — อย่าปิดกุญแจหรือถอดสาย ให้กดอัดไฟซ้ำทันที (กล่องจะอยู่โหมดกู้คืน)', 'er');
+      }
       App.toast('อัดไฟไม่สำเร็จ — ดูบันทึก', 'bad');
       render();
       return;
     }
 
     running = false;
+    updateBgIndicator();
     render();
   }
 
@@ -699,7 +1324,8 @@
     const mod = App.changedBytes();
     App.sheet(
       '<div class="sh-head"><b>ยืนยันการอัดไฟ (110cc–160cc)</b><button class="x" onclick="App.closeSheet()">✕</button></div>' +
-      '<div class="sh-sub">' + App.esc(s.binName) + ' · ' + App.kb(s.bin.length) + ' · แก้ ' + mod + ' ไบต์' +
+      '<div class="sh-sub">' + App.esc(s.binName) + ' · ' + App.kb(s.bin.length) + ' · ' +
+      (mod ? (mod + ' ไบต์ต่าง') : '0 ไบต์ต่าง') +
       (s.xdf ? ' · ' + App.esc(s.xdfName) : '') + '</div>' +
       '<div class="note red"><b>คำเตือน:</b> ตรวจรหัสกล่องและไฟล์ให้ตรงรุ่น/ปี สำรองไฟล์เดิมทุกครั้ง ' +
       'และต่อไฟเลี้ยงให้เสถียรห้ามไฟตกขณะเขียนข้อมูล</div>' +
@@ -1013,7 +1639,7 @@
       '<div class="note blue mono" style="font-size:10px;line-height:1.8">BAUD: 10400 8N1 · ECHO FILTER: ON\n' +
       'WAKE: BREAK 70ms -> HIGH 130ms -> FE 04 72 8C / 2C 54 4E 23\n' +
       'INIT: 72 05 00 F0 99 · CSUM: Two\'s Complement ((0x100 - sum) & 0xFF)</div>' +
-      '<div class="sh-sub" style="margin-top:9px">หากต้องการแฟลชกล่อง Honda 110cc–160cc รุ่นใดเป็นพิเศษ ให้เติมฟังก์ชัน buildEraseFrame / buildWriteFrame / buildReadFrame / buildResetFrame ใน HONDA_FLASH_CFG ให้ตรงกับ bootloader ของรุ่นนั้น</div>'
+      '<div class="sh-sub" style="margin-top:9px">ควรยืนยันคำสั่งเฉพาะรุ่นกล่องและทดสอบบนม้านั่งไฟเลี้ยงนิ่งก่อนใช้งานจริง</div>'
     );
   }
 
@@ -1021,6 +1647,7 @@
   function bindHold() {
     const btn = $id('btnFlash');
     const fill = $id('flashHold');
+    if (!btn) return;
     const stop = () => {
       clearInterval(holdTimer);
       holdTimer = 0;
@@ -1064,7 +1691,7 @@
     if (built) return;
     built = true;
 
-    $id('btnBackup').onclick = () => {
+    if ($id('btnBackup')) $id('btnBackup').onclick = () => {
       const s = App.state;
       if (!s.orig) return;
       const base = (s.binName || 'ecu').replace(/\.[^.]+$/, '');
@@ -1073,7 +1700,7 @@
       log('ดาวน์โหลดไฟล์สำรอง ' + base + '-backup.bin', 'ok');
     };
 
-    $id('btnExport').onclick = () => {
+    if ($id('btnExport')) $id('btnExport').onclick = () => {
       const s = App.state;
       if (!s.bin) return;
       const base = (s.binName || 'ecu').replace(/\.[^.]+$/, '');
@@ -1082,13 +1709,16 @@
       log('บันทึก ' + base + '-tuned.bin', 'ok');
     };
 
-    $id('btnFlashLoadBin').onclick = () => App.pick('bin');
-    $id('btnFlashLoadXdf').onclick = () => App.pick('xdf');
-    $id('btnConnect').onclick = startConnectReal;
-    $id('btnSim').onclick = useDemo;
-    $id('flashMode').style.cursor = 'pointer';
-    $id('flashMode').onclick = protocolSheet;
-    $id('ckDefRow').onclick = protocolSheet;
+    if ($id('btnFlashLoadBin')) $id('btnFlashLoadBin').onclick = () => App.pick('bin');
+    if ($id('btnFlashLoadXdf')) $id('btnFlashLoadXdf').onclick = () => App.pick('xdf');
+
+    if ($id('btnConnect')) $id('btnConnect').onclick = startConnectReal;
+    if ($id('btnSim')) $id('btnSim').onclick = useDemo;
+    if ($id('flashMode')) {
+      $id('flashMode').style.cursor = 'pointer';
+      $id('flashMode').onclick = protocolSheet;
+    }
+    if ($id('ckDefRow')) $id('ckDefRow').onclick = protocolSheet;
     const proto = $id('btnProto');
     if (proto) proto.onclick = protocolSheet;
     const rawBtn = $id('btnRaw');
