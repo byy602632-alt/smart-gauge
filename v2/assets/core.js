@@ -1175,7 +1175,13 @@
 
   App.chooseTransport = function (cb) {
     const S = App.serial;
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
     if (!S.secure() || !S.supported()) { App.toast(S.why(), 'bad'); return; }
+    /* มือถือ: ข้ามหน้าเลือก — ใช้ USB ที่ baud เริ่มต้น (สแกนอัตโนมัติใน connectReal) */
+    if (isMobile && S.usbSupported() && !S.bleSupported()) {
+      cb('usb');
+      return;
+    }
     const BAUDS = [10400, 9600, 4800, 38400, 57600, 115200];
     let h = '<div class="sh-head"><b>เชื่อมต่ออุปกรณ์</b><button class="x" onclick="App.closeSheet()">✕</button></div>' +
       '<div class="lbl">บอดเรต (K-line ปกติ = 10400)</div><div class="row" style="flex-wrap:wrap;gap:6px" id="trBauds">';
